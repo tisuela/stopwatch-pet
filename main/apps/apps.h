@@ -6,6 +6,7 @@
 #pragma once
 #include "app_launcher/app_launcher.h"
 #include "app_fluidbox/app_fluidbox.h"
+#include "app_pet/app_pet.h"
 #include "app_watch_face/app_watch_face.h"
 #include "app_stopwatch/app_stopwatch.h"
 #include "app_setup/app_setup.h"

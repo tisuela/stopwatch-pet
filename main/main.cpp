@@ -36,6 +36,7 @@ extern "C" void app_main(void)
     GetMooncake().installApp(std::make_unique<AppLuckyWheel>());
     GetMooncake().installApp(std::make_unique<AppSetup>());
     GetMooncake().installApp(std::make_unique<AppFluidBox>());
+    GetMooncake().installApp(std::make_unique<AppPet>());
 
     // Main loop
     while (1) {

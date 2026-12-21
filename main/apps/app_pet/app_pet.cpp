@@ -1,0 +1,752 @@
+/*
+ * Pocket pet app for the M5Stack StopWatch.
+ *
+ *  - main loop (onRunning): keys, touch, IMU → motion events + body physics, brain
+ *  - render task (other core): TamaFi face sprite + body, the only code touching face.*
+ *  - audio task: mic PCM → pet::Hearing (clap / listening / music)
+ */
+#include "app_pet.h"
+
+#include <icon_pet.h>
+#include <hal/hal.h>
+#include <hal/utils/settings/settings.h>
+#include <mooncake_log.h>
+#include <esp_timer.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <vector>
+
+// face.h pulls in the TamaFi Arduino shims (global min/max templates); keep it last.
+#include "pet/face/face.h"
+
+namespace {
+
+constexpr int kScreen        = 466;
+constexpr float kCenter      = kScreen / 2.0f;
+constexpr float kArenaRadius = 226.0f;
+constexpr float kBodyRadius  = 110.0f;  // physics radius ≈ half the eye span
+constexpr float kFaceZoom    = 1.35f;  // "Glow" style: 240 px TamaFi sprite → eyes span ~210 px
+constexpr float kHaloRadius  = 150.0f;
+constexpr float kTreatRadius = 16.0f;
+constexpr int kImuHz         = 100;
+constexpr int kRenderHz      = 30;
+constexpr int kBrainHz       = 20;
+constexpr int64_t kSaveEveryUs = 120LL * 1000 * 1000;
+constexpr size_t kMicBlock   = 256;  // 5.8 ms @ 44.1 kHz
+constexpr const char* kSaveNs  = "pet";
+constexpr const char* kSaveKey = "state";
+
+static_assert(static_cast<int>(pet::Mood::Blink) == TAMAFI_MOOD_BLINK, "pet::Mood must mirror TamafiMood");
+static_assert(static_cast<int>(pet::Mood::Listen) == TAMAFI_MOOD_LISTEN, "pet::Mood must mirror TamafiMood");
+
+pet::BodyTuning treatTuning()
+{
+    pet::BodyTuning t;
+    t.damping     = 0.9f;
+    t.restitution = 0.6f;
+    t.homeSpring  = 0.8f;
+    return t;
+}
+
+uint32_t nowMs()
+{
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+uint16_t rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    return lgfx::color565(r, g, b);
+}
+
+struct Rgb {
+    float r, g, b;
+};
+
+// "Glow" style: tint for the eyes and halo per mood (eyes are multiplied towards it).
+Rgb moodColor(uint8_t mood, bool sleeping)
+{
+    if (sleeping) return {90, 110, 170};
+    switch (static_cast<pet::Mood>(mood)) {
+        case pet::Mood::Love:
+        case pet::Mood::Shy:
+            return {255, 120, 190};
+        case pet::Mood::Angry:
+            return {255, 110, 90};
+        case pet::Mood::Sad:
+        case pet::Mood::Cry:
+            return {110, 140, 255};
+        case pet::Mood::Excited:
+        case pet::Mood::Laugh:
+        case pet::Mood::Happy:
+        case pet::Mood::Wink:
+            return {120, 255, 200};
+        case pet::Mood::Scared:
+        case pet::Mood::Surprised:
+            return {255, 230, 120};
+        case pet::Mood::Dizzy:
+            return {190, 140, 255};
+        case pet::Mood::Bored:
+        case pet::Mood::Think:
+            return {170, 180, 200};
+        default:
+            return {140, 210, 255};
+    }
+}
+
+// Multiply the face sprite towards the tint, in place. LovyanGFX keeps 16-bit sprites
+// as byte-swapped RGB565; black (0) stays black, so it remains the transparent key.
+void tintSprite(LGFX_Sprite& spr, const Rgb& t)
+{
+    auto* px     = static_cast<uint16_t*>(spr.getBuffer());
+    const int n  = spr.width() * spr.height();
+    const int mr = static_cast<int>(256 * (0.55f + 0.45f * t.r / 255.0f));
+    const int mg = static_cast<int>(256 * (0.55f + 0.45f * t.g / 255.0f));
+    const int mb = static_cast<int>(256 * (0.55f + 0.45f * t.b / 255.0f));
+    if (!px) return;
+    for (int i = 0; i < n; ++i) {
+        uint16_t c = px[i];
+        if (!c) continue;
+        c       = static_cast<uint16_t>((c >> 8) | (c << 8));
+        int r   = ((c >> 11) & 31) * mr >> 8;
+        int g   = ((c >> 5) & 63) * mg >> 8;
+        int b   = (c & 31) * mb >> 8;
+        c       = static_cast<uint16_t>((std::min(r, 31) << 11) | (std::min(g, 63) << 5) | std::min(b, 31));
+        px[i]   = static_cast<uint16_t>((c >> 8) | (c << 8));
+    }
+}
+
+}  // namespace
+
+AppPet::AppPet()
+{
+    setAppInfo().name = "Pet";
+    setAppInfo().icon = const_cast<mcui::render::SurfaceView*>(&stopwatch_assets::icon_pet);
+}
+
+void AppPet::onCreate()
+{
+    mclog::tagInfo(getAppInfo().name, "on create");
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  Lifecycle                                 */
+/* -------------------------------------------------------------------------- */
+
+void AppPet::onOpen()
+{
+    mclog::tagInfo(getAppInfo().name, "on open");
+
+    _keys  = std::make_unique<input::KeyManager>();
+    _body  = std::make_unique<pet::Body>(kCenter, kCenter, kArenaRadius, kBodyRadius);
+    _treat = std::make_unique<pet::Body>(kCenter, kCenter, kArenaRadius, kTreatRadius, treatTuning());
+    _motion = pet::MotionDetector();
+    _brain  = pet::Brain();
+    loadState();
+    _brain.begin(nowMs());
+
+    _treat_active = false;
+    _touching = _petting = false;
+    _stats_until          = nowMs() + 3000;  // show needs briefly on open
+    _last_phase           = 0;
+    _say_seq              = 0;
+
+    const int64_t now = esp_timer_get_time();
+    _last_us = _next_imu_us = _next_brain_us = now;
+    _next_save_us                             = now + kSaveEveryUs;
+
+    publishFrame(nowMs());
+    startTasks();
+}
+
+void AppPet::onClose()
+{
+    mclog::tagInfo(getAppInfo().name, "on close");
+    stopTasks();
+    saveState();
+    _keys.reset();
+    _body.reset();
+    _treat.reset();
+    GetHAL().stopVibrate();
+    GetHAL().invalidateMooncakeFrame();
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  Main loop                                 */
+/* -------------------------------------------------------------------------- */
+
+void AppPet::onRunning()
+{
+    auto& hal       = GetHAL();
+    const auto key  = _keys ? _keys->update() : input::KeyEvent::None;
+    const uint32_t ms = nowMs();
+
+    if (key == input::KeyEvent::GoHome) {
+        close();
+        return;
+    }
+    if (key == input::KeyEvent::GoPrevious) spawnTreat(ms);                      // KeyA: treat
+    if (key == input::KeyEvent::GoNext) _stats_until = _stats_until > ms ? 0 : ms + 5000;  // KeyB: needs ring
+
+    updateTouch(ms);
+
+    const int64_t now_us = esp_timer_get_time();
+    const float dt       = std::clamp((now_us - _last_us) * 1e-6f, 0.0f, 0.05f);
+    _last_us             = now_us;
+
+    // ---- IMU → motion events ----
+    if (now_us >= _next_imu_us) {
+        _next_imu_us = now_us + 1000000 / kImuHz;
+        hal.updateImuData();
+        const auto imu = hal.getImuData();
+        const auto ev  = _motion.update(imu.accelX, imu.accelY, imu.accelZ, ms);
+        _hx            = imu.accelX - _motion.gravityX();
+        _hy            = imu.accelY - _motion.gravityY();
+        if (ms >= _next_imu_log) {  // tuning aid
+            _next_imu_log = ms + 250;
+            mclog::tagInfo("Pet-IMU", "a {:+.2f} {:+.2f} {:+.2f} |a| {:.2f} lpZ {:+.2f} act {:.2f} mood {}",
+                           imu.accelX, imu.accelY, imu.accelZ,
+                           std::sqrt(imu.accelX * imu.accelX + imu.accelY * imu.accelY + imu.accelZ * imu.accelZ),
+                           _motion.gravityZ(), _motion.activity(), static_cast<int>(_out.mood));
+        }
+
+        switch (ev) {
+            case pet::MotionEvent::Shake:
+                _brain.stimulus(pet::Stimulus::Shake, ms);
+                break;
+            case pet::MotionEvent::Tap:
+                _brain.stimulus(pet::Stimulus::Tap, ms);
+                break;
+            case pet::MotionEvent::FaceDown:
+                _brain.stimulus(pet::Stimulus::FaceDown, ms);
+                break;
+            case pet::MotionEvent::FaceUp:
+                _brain.stimulus(pet::Stimulus::FaceUp, ms);
+                break;
+            default:
+                break;
+        }
+        if (ev != pet::MotionEvent::None) {
+            mclog::tagInfo(getAppInfo().name, "motion event {}", static_cast<int>(ev));
+            // Wrist thumps are loud in the mic: don't count them as sounds.
+            _holdoff_until.store(ms + 250);
+        }
+    }
+
+    // ---- sound events from the audio task ----
+    const uint32_t sev = _sound_events.exchange(0);
+    if (sev & (1u << static_cast<int>(pet::SoundEvent::Clap))) {
+        mclog::tagInfo(getAppInfo().name, "clap");
+        _brain.stimulus(pet::Stimulus::Clap, ms);
+    }
+
+    // ---- physics ----
+    const bool sleeping = _brain.sleeping();
+    _body->setHome(!_petting);
+    const float impact = _body->step(dt, _motion.gravityX(), _motion.gravityY(), _hx, _hy);
+    if (impact > 0) {
+        const float strength = std::min(impact / 900.0f, 1.0f);
+        _brain.stimulus(pet::Stimulus::Bump, ms, strength);
+        if (ms - _last_bump_buzz > 150) {
+            _last_bump_buzz = ms;
+            hal.vibrate(static_cast<uint16_t>(12 + 40 * strength), static_cast<uint8_t>(35 + 60 * strength));
+        }
+    }
+
+    if (_treat_active) {
+        _treat->step(dt, _motion.gravityX(), _motion.gravityY(), _hx, _hy);
+        // The pet wanders towards food when the watch is flat.
+        if (!sleeping) {
+            const float dx = _treat->x() - _body->x(), dy = _treat->y() - _body->y();
+            const float d  = std::sqrt(dx * dx + dy * dy);
+            if (d > 1.0f) _body->impulse(dx / d * 260.0f * dt, dy / d * 260.0f * dt);
+            if (d < kBodyRadius * 0.75f) {
+                _treat_active = false;
+                _brain.stimulus(pet::Stimulus::Eat, ms);
+            }
+        }
+        if (ms - _treat_spawn_ms > 30000) _treat_active = false;  // it rolled away / spoiled
+    }
+
+    // ---- brain (20 Hz) ----
+    if (now_us >= _next_brain_us) {
+        _next_brain_us = now_us + 1000000 / kBrainHz;
+        pet::Context ctx;
+        ctx.hearing  = _hearing.load();
+        ctx.music    = _music.load();
+        ctx.touching = _petting;
+        ctx.faceDown = _motion.isFaceDown();
+        _out         = _brain.tick(ms, 1.0f / kBrainHz, ctx);
+
+        if (_out.say) {
+            std::strncpy(_say_buf, _out.say, sizeof(_say_buf) - 1);
+            _say_buf[sizeof(_say_buf) - 1] = 0;
+            _say_ms                        = _out.sayMs;
+            _say_seq++;
+        }
+        if (_out.hop > 0) _body->hop(_out.hop);
+        if (_out.buzzMs) hal.vibrate(_out.buzzMs, _out.buzzStrength);
+        if (_out.chirp != pet::Chirp::None) playChirp(_out.chirp, ms);
+
+        // Dance: hop on every beat.
+        // Dance: hop each time the beat phase wraps around.
+        const float phase = _beat_phase.load();
+        if (_out.dance && phase < _last_phase - 0.5f) _body->hop(0.35f);
+        _last_phase = phase;
+    }
+
+    // ---- periodic save ----
+    if (now_us >= _next_save_us) {
+        _next_save_us = now_us + kSaveEveryUs;
+        saveState();
+    }
+
+    publishFrame(ms);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                Input helpers                               */
+/* -------------------------------------------------------------------------- */
+
+void AppPet::updateTouch(uint32_t ms)
+{
+    const auto tp   = GetHAL().getTouchPoint();
+    const bool down = tp.num > 0 && tp.x >= 0 && tp.y >= 0;
+
+    if (down) {
+        const float dx    = tp.x - _body->x(), dy = tp.y - _body->y();
+        const bool on_pet = dx * dx + dy * dy < (kBodyRadius * 1.25f) * (kBodyRadius * 1.25f);
+        if (!_touching) {
+            _touch_since = ms;
+            if (!on_pet) {
+                // Poke empty space: the pet scoots over to look.
+                const float d = std::sqrt(dx * dx + dy * dy);
+                if (d > 1) _body->impulse(dx / d * 380.0f, dy / d * 380.0f);
+            }
+        }
+        if (on_pet && !_petting && ms - _touch_since > 200) {
+            _petting = true;
+            _brain.stimulus(pet::Stimulus::PetStart, ms);
+        }
+        if (_petting) {
+            // Hold the pet gently under the finger while stroking.
+            _body->impulse(dx * 0.08f, dy * 0.08f);
+            if (ms >= _next_purr_ms && !_brain.sleeping()) {
+                _next_purr_ms = ms + 380;
+                GetHAL().vibrate(28, 22);  // purr
+            }
+        }
+        _touch_x = tp.x;
+        _touch_y = tp.y;
+    } else {
+        if (_petting) _brain.stimulus(pet::Stimulus::PetStop, ms);
+        _petting = false;
+        _touch_x = _touch_y = -1;
+    }
+    _touching = down;
+}
+
+void AppPet::spawnTreat(uint32_t ms)
+{
+    // Drop it from "above". The accelerometer reads the support force, so the
+    // low-passed (gx, gy) already points to the top of the tilted screen.
+    float ux = _motion.gravityX(), uy = _motion.gravityY();
+    float n  = std::sqrt(ux * ux + uy * uy);
+    if (n < 0.15f) {
+        // Lying flat: put it on the far side of the arena from the pet.
+        ux = kCenter - _body->x();
+        uy = kCenter - _body->y();
+        n  = std::sqrt(ux * ux + uy * uy);
+        if (n < 1.0f) ux = 0.0f, uy = -1.0f, n = 1.0f;  // pet centred: top of the screen
+    }
+    const float r = kArenaRadius - kTreatRadius - 4;
+    _treat->place(kCenter + ux / n * r, kCenter + uy / n * r);
+    _treat_active   = true;
+    _treat_spawn_ms = ms;
+    _brain.stimulus(pet::Stimulus::TreatDropped, ms);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                    Sound                                   */
+/* -------------------------------------------------------------------------- */
+
+void AppPet::playChirp(pet::Chirp chirp, uint32_t ms)
+{
+    struct Note {
+        float f0, f1, dur, vib;
+    };
+    std::vector<Note> notes;
+    switch (chirp) {
+        case pet::Chirp::Happy:
+            notes = {{880, 1320, 0.07f, 0}, {1100, 1650, 0.08f, 0}};
+            break;
+        case pet::Chirp::Yum:
+            notes = {{660, 700, 0.05f, 0}, {880, 920, 0.05f, 0}, {990, 1200, 0.08f, 0}};
+            break;
+        case pet::Chirp::Startle:
+            notes = {{600, 1900, 0.09f, 0}};
+            break;
+        case pet::Chirp::Grumble:
+            notes = {{230, 170, 0.28f, 18}};
+            break;
+        case pet::Chirp::Yawn:
+            notes = {{700, 330, 0.42f, 4}};
+            break;
+        case pet::Chirp::Hello:
+            notes = {{990, 1320, 0.07f, 0}, {1320, 1320, 0.06f, 0}};
+            break;
+        default:
+            return;
+    }
+
+    const int sr = GetHAL().getAudioSampleRate();
+    std::vector<int16_t> pcm;
+    float phase = 0, total = 0;
+    for (const auto& n : notes) {
+        const int count = static_cast<int>(n.dur * sr);
+        for (int i = 0; i < count; ++i) {
+            const float t   = static_cast<float>(i) / count;
+            const float f   = n.f0 + (n.f1 - n.f0) * t + (n.vib ? std::sin(i * 2 * 3.14159f * n.vib / sr) * 25.0f : 0);
+            phase += 2 * 3.14159f * f / sr;
+            const float env = std::min(1.0f, std::min(t * 12.0f, (1 - t) * 6.0f));
+            // A touch of 2nd harmonic makes it sound less like a test tone.
+            const float s = (std::sin(phase) * 0.8f + std::sin(phase * 2) * 0.2f) * env * 0.32f;
+            pcm.push_back(static_cast<int16_t>(s * 32767));
+        }
+        // short gap between notes
+        pcm.insert(pcm.end(), sr / 100, 0);
+        total += n.dur + 0.01f;
+    }
+    _holdoff_until.store(ms + static_cast<uint32_t>(total * 1000) + 250);  // don't hear ourselves
+    GetHAL().audioPlay(pcm, true);
+}
+
+void AppPet::audioEntry(void* arg)
+{
+    auto* self = static_cast<AppPet*>(arg);
+    self->audioLoop();
+    xSemaphoreGive(self->_audio_done);
+    vTaskDelete(nullptr);
+}
+
+void AppPet::audioLoop()
+{
+    pet::Hearing hearing;
+    std::vector<int16_t> block(kMicBlock);
+    uint32_t applied_holdoff = 0;
+    uint32_t next_log        = 0;
+
+    while (_running.load()) {
+        if (!GetHAL().audioReadMic(block.data(), block.size())) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        const uint32_t ms = nowMs();
+        const uint32_t ho = _holdoff_until.load();
+        if (ho != applied_holdoff && ho > ms) {
+            hearing.holdoff(ms, ho - ms);
+            applied_holdoff = ho;
+        }
+
+        const auto ev = hearing.process(block.data(), block.size(), ms);
+        if (ev != pet::SoundEvent::None) _sound_events.fetch_or(1u << static_cast<int>(ev));
+        _hearing.store(hearing.hearing());
+        _music.store(hearing.music());
+        _beat_phase.store(hearing.beatPhase(ms));
+        _sound_level.store(hearing.level());
+
+        if (ms >= next_log) {  // tuning aid: idf.py monitor
+            next_log = ms + 2000;
+            mclog::tagInfo("Pet-Ear", "level {:.4f} floor {:.4f} hearing {} music {} bpm {}", hearing.level(),
+                           hearing.noiseFloor(), hearing.hearing(), hearing.music(),
+                           hearing.music() ? 60000 / std::max<uint32_t>(1, hearing.beatPeriodMs()) : 0);
+        }
+        taskYIELD();
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  Rendering                                 */
+/* -------------------------------------------------------------------------- */
+
+void AppPet::publishFrame(uint32_t ms)
+{
+    Frame f;
+    if (_body) {
+        f.x    = _body->x();
+        f.y    = _body->y();
+        f.sx   = _body->scaleX();
+        f.sy   = _body->scaleY();
+        f.lean = std::clamp(_body->vx() / 45.0f, -10.0f, 10.0f);
+        f.hop  = _body->hopLift();
+    }
+    f.mood      = static_cast<uint8_t>(_out.mood);
+    f.sleeping  = _out.sleeping;
+    f.dancing   = _out.dance;
+    f.beatPhase = _beat_phase.load();
+    f.hearing   = _hearing.load();
+    f.soundLevel = _sound_level.load();
+
+    // Where should the eyes look? (TamaFi gaze range is about ±22 x ±16 px)
+    float tx = 0, ty = 0;
+    bool look = false;
+    if (_treat_active && _treat) {
+        tx = _treat->x() - f.x, ty = _treat->y() - f.y, look = true;
+    } else if (_touch_x >= 0) {
+        tx = _touch_x - f.x, ty = _touch_y - f.y, look = true;
+    } else if (_body) {
+        const float sp = std::sqrt(_body->vx() * _body->vx() + _body->vy() * _body->vy());
+        if (sp > 60) tx = _body->vx(), ty = _body->vy(), look = true;
+    }
+    if (look) {
+        const float n = std::max(1.0f, std::sqrt(tx * tx + ty * ty));
+        f.lookActive  = true;
+        f.lookX       = tx / n * 20.0f;
+        f.lookY       = ty / n * 14.0f;
+    }
+
+    std::memcpy(f.say, _say_buf, sizeof(f.say));
+    f.sayMs  = _say_ms;
+    f.saySeq = _say_seq;
+
+    f.treat = _treat_active;
+    if (_treat_active && _treat) {
+        f.treatX     = _treat->x();
+        f.treatY     = _treat->y();
+        const uint32_t age = ms - _treat_spawn_ms;
+        f.treatAlpha = age > 25000 ? std::max(0.0f, 1.0f - (age - 25000) / 5000.0f) : 1.0f;
+    }
+    f.showStats = ms < _stats_until;
+    const auto& s = _brain.stats();
+    f.fullness  = s.fullness;
+    f.energy    = s.energy;
+    f.happiness = s.happiness;
+
+    portENTER_CRITICAL(&_frame_lock);
+    _frame = f;
+    portEXIT_CRITICAL(&_frame_lock);
+}
+
+void AppPet::renderEntry(void* arg)
+{
+    auto* self = static_cast<AppPet*>(arg);
+    self->renderLoop();
+    xSemaphoreGive(self->_render_done);
+    vTaskDelete(nullptr);
+}
+
+void AppPet::renderLoop()
+{
+    auto& hal     = GetHAL();
+    auto& display = hal.getDisplay();
+
+    hal.beginDisplayFrame();
+    faceInit(display);
+    faceSetMood(TAMAFI_MOOD_BLINK);  // skips TamaFi's ASCII boot animation
+    display.fillScreen(TFT_BLACK);
+    hal.presentDisplayFrame();
+
+    uint8_t mood     = 255;
+    uint32_t say_seq = 0;
+    bool looking     = false;
+    const int64_t period = 1000000 / kRenderHz;
+    int64_t next         = esp_timer_get_time();
+    int64_t next_log     = next + 2000000;
+    int frames           = 0;
+
+    while (_running.load()) {
+        const int64_t now = esp_timer_get_time();
+        if (now < next) {
+            vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS((next - now) / 1000)));
+            continue;
+        }
+        next = now + period;
+
+        Frame f;
+        portENTER_CRITICAL(&_frame_lock);
+        f = _frame;
+        portEXIT_CRITICAL(&_frame_lock);
+
+        // Apply brain → face (TamaFi API is single-threaded: only called here).
+        if (f.mood != mood) {
+            mood = f.mood;
+            faceSetMood(static_cast<TamafiMood>(mood));
+        }
+        if (f.saySeq != say_seq) {
+            say_seq = f.saySeq;
+            if (f.say[0]) faceSay(f.say, f.sayMs);
+        }
+        if (f.lookActive) {
+            faceSetLook(f.lookX, f.lookY);
+            looking = true;
+        } else if (looking) {
+            faceClearLook();
+            looking = false;
+        }
+        faceTick(false);  // advance + rasterise into the face sprite; we composite it ourselves
+        if (auto* spr = faceSprite()) tintSprite(*spr, moodColor(f.mood, f.sleeping));
+
+        hal.beginDisplayFrame();
+        drawFrame(f);
+        hal.presentDisplayFrame();
+        frames++;
+        if (now >= next_log) {
+            mclog::tagInfo("Pet-Render", "fps {} mood {} sleeping {}", frames / 2, static_cast<int>(mood), f.sleeping);
+            frames   = 0;
+            next_log = now + 2000000;
+        }
+        vTaskDelay(1);
+    }
+
+    faceShutdown();
+}
+
+void AppPet::drawFrame(const Frame& f)
+{
+    auto& d = GetHAL().getDisplay();
+
+    float bob = 0;
+    if (f.dancing) bob = -std::sin(f.beatPhase * 3.14159f) * 12.0f;
+    const float cx   = f.x;
+    const float cy   = f.y - f.hop * 0.35f + bob;
+    const float lift = 1.0f + f.hop / 600.0f;
+
+    // Clear only what changed: the framebuffer lives in PSRAM and a full-screen clear
+    // every frame costs a big chunk of the frame budget. Rim overlays force a full clear.
+    struct Box {
+        int x0, y0, x1, y1;
+    };
+    static Box prev       = {0, 0, kScreen, kScreen};
+    static bool prev_full = true;
+    const float ext       = std::max(kHaloRadius, 120.0f * kFaceZoom * 1.08f) * lift * std::max(f.sx, f.sy) + 6;
+    const Box cur         = {std::max(0, static_cast<int>(cx - ext)), std::max(0, static_cast<int>(cy - ext)),
+                             std::min(kScreen, static_cast<int>(cx + ext) + 1), std::min(kScreen, static_cast<int>(cy + ext) + 1)};
+    const bool full       = f.showStats || f.treat || f.hearing;
+    if (full || prev_full) {
+        d.fillScreen(TFT_BLACK);
+    } else {
+        const int x0 = std::min(prev.x0, cur.x0), y0 = std::min(prev.y0, cur.y0);
+        const int x1 = std::max(prev.x1, cur.x1), y1 = std::max(prev.y1, cur.y1);
+        d.fillRect(x0, y0, x1 - x0, y1 - y0, TFT_BLACK);
+    }
+    prev      = cur;
+    prev_full = full;
+
+    // Arena rim.
+    d.drawCircle(kCenter, kCenter, kArenaRadius + 3, rgb(28, 34, 44));
+
+    // Needs ring (KeyB): fullness / energy / happiness as three 100° arcs.
+    if (f.showStats) {
+        struct Gauge {
+            float value;
+            uint16_t on, off;
+            float start;
+        };
+        const Gauge gauges[3] = {
+            {f.fullness, rgb(255, 150, 40), rgb(50, 30, 10), 130},
+            {f.energy, rgb(150, 230, 60), rgb(30, 45, 12), 250},
+            {f.happiness, rgb(255, 90, 170), rgb(50, 18, 34), 10},
+        };
+        for (const auto& g : gauges) {
+            const float span = 100.0f;
+            d.fillArc(kCenter, kCenter, 218, 228, g.start, g.start + span, g.off);
+            if (g.value > 0.5f) d.fillArc(kCenter, kCenter, 218, 228, g.start, g.start + span * g.value / 100.0f, g.on);
+        }
+        d.setTextDatum(textdatum_t::middle_center);
+        d.setTextColor(rgb(180, 180, 190));
+        d.setTextSize(1);
+        d.drawString("food", kCenter + std::cos(180 * 0.01745f) * 196, kCenter + std::sin(180 * 0.01745f) * 196);
+        d.drawString("energy", kCenter + std::cos(300 * 0.01745f) * 196, kCenter + std::sin(300 * 0.01745f) * 196);
+        d.drawString("joy", kCenter + std::cos(60 * 0.01745f) * 196, kCenter + std::sin(60 * 0.01745f) * 196);
+    } else if (f.hearing) {
+        // Little "listening" pulse at the rim.
+        const float lv = std::min(1.0f, f.soundLevel * 40.0f);
+        d.fillArc(kCenter, kCenter, 222, 222 + 2 + static_cast<int>(lv * 5), 250, 290, rgb(80, 160, 200));
+    }
+
+    // Treat.
+    if (f.treat) {
+        const uint8_t a = static_cast<uint8_t>(255 * f.treatAlpha);
+        d.fillCircle(f.treatX, f.treatY, kTreatRadius, rgb(a * 0.85f, a * 0.55f, a * 0.2f));
+        d.fillCircle(f.treatX - 5, f.treatY - 4, 3, rgb(a * 0.35f, a * 0.2f, a * 0.08f));
+        d.fillCircle(f.treatX + 6, f.treatY + 2, 2, rgb(a * 0.35f, a * 0.2f, a * 0.08f));
+        d.fillCircle(f.treatX - 1, f.treatY + 7, 2, rgb(a * 0.35f, a * 0.2f, a * 0.08f));
+    }
+
+    // Halo: soft radial glow in the (smoothed) mood colour, drawn as concentric discs.
+    static Rgb col = {140, 210, 255};
+    const Rgb target = moodColor(f.mood, f.sleeping);
+    col.r += (target.r - col.r) * 0.10f;
+    col.g += (target.g - col.g) * 0.10f;
+    col.b += (target.b - col.b) * 0.10f;
+
+    const float strength = f.sleeping ? 0.12f : 0.26f;
+    constexpr int kRings = 4;
+    for (int i = 0; i < kRings; ++i) {
+        const float u = static_cast<float>(i) / kRings;  // 0 = outermost ring
+        const float r = kHaloRadius * (1.0f - u) * lift;
+        const float k = strength * u * u;
+        d.fillEllipse(cx, cy, r * f.sx, r * f.sy, rgb(col.r * k, col.g * k, col.b * k));
+    }
+
+    // Face: tinted TamaFi sprite, black = transparent, following the squash.
+    if (auto* face = faceSprite()) {
+        face->pushRotateZoom(&d, cx, cy, f.lean, kFaceZoom * f.sx * lift, kFaceZoom * f.sy * lift, TFT_BLACK);
+    }
+}
+
+void AppPet::startTasks()
+{
+    _running.store(true);
+    _render_done = xSemaphoreCreateBinary();
+    _audio_done  = xSemaphoreCreateBinary();
+
+    const BaseType_t app_core   = xPortGetCoreID();
+    const BaseType_t other_core = app_core == 0 ? 1 : 0;
+    if (xTaskCreatePinnedToCore(renderEntry, "pet-render", 8192, this, 1, &_render_task, other_core) != pdPASS) {
+        _render_task = nullptr;
+        mclog::tagError(getAppInfo().name, "render task failed");
+    }
+    if (xTaskCreatePinnedToCore(audioEntry, "pet-audio", 4096, this, 2, &_audio_task, app_core) != pdPASS) {
+        _audio_task = nullptr;
+        mclog::tagError(getAppInfo().name, "audio task failed");
+    }
+}
+
+void AppPet::stopTasks()
+{
+    _running.store(false);
+    if (_render_task && _render_done) xSemaphoreTake(_render_done, portMAX_DELAY);
+    if (_audio_task && _audio_done) xSemaphoreTake(_audio_done, portMAX_DELAY);
+    _render_task = _audio_task = nullptr;
+    if (_render_done) vSemaphoreDelete(_render_done);
+    if (_audio_done) vSemaphoreDelete(_audio_done);
+    _render_done = _audio_done = nullptr;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 Persistence                                */
+/* -------------------------------------------------------------------------- */
+
+void AppPet::loadState()
+{
+    Settings settings(kSaveNs, false);
+    pet::SaveData data;
+    size_t len = sizeof(data);
+    if (settings.GetBlob(kSaveKey, &data, &len) == ESP_OK && len == sizeof(data)) {
+        _brain.load(data, static_cast<int64_t>(time(nullptr)));
+        const auto& s = _brain.stats();
+        mclog::tagInfo(getAppInfo().name, "loaded: food {:.0f} energy {:.0f} joy {:.0f}", s.fullness, s.energy,
+                       s.happiness);
+    } else {
+        mclog::tagInfo(getAppInfo().name, "new pet");
+    }
+}
+
+void AppPet::saveState()
+{
+    const pet::SaveData data = _brain.save(static_cast<int64_t>(time(nullptr)));
+    Settings settings(kSaveNs, true);
+    settings.SetBlob(kSaveKey, &data, sizeof(data));
+}

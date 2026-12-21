@@ -134,6 +134,14 @@ public:
         }
     }
 
+    bool readMic(int16_t* out, std::size_t count)
+    {
+        // Deliberately does NOT take _mutex: this read blocks for count/sample_rate and a
+        // caller reading continuously would starve play()/setVolume() (which lock it).
+        // RX and TX are separate I2S channels and the play task already streams unlocked.
+        return esp_codec_dev_read(_codec_dev, out, sizeof(int16_t) * count) == ESP_OK;
+    }
+
     void record(std::vector<int16_t>& data, uint16_t durationMs, float gain)
     {
         std::lock_guard<std::mutex> lock(_mutex);
@@ -489,6 +497,11 @@ void Hal::audioPlay(std::vector<int16_t>& data, bool async)
 int Hal::getAudioSampleRate()
 {
     return _audio_codec.sample_rate;
+}
+
+bool Hal::audioReadMic(int16_t* out, std::size_t count)
+{
+    return _audio_codec.readMic(out, count);
 }
 
 void Hal::updateAudioSpectrum()

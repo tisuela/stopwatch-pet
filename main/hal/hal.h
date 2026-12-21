@@ -164,6 +164,9 @@ public:
         float peakFrequencyHz                  = 0.0f;
     };
     void updateAudioSpectrum();
+    // Read raw mono mic PCM at getAudioSampleRate(). Blocks for count / sampleRate seconds.
+    // Safe to call continuously from a background task while audioPlay() is used.
+    bool audioReadMic(int16_t* out, std::size_t count);
     const AudioSpectrumFrame& getAudioSpectrum() const
     {
         return _audio_spectrum;

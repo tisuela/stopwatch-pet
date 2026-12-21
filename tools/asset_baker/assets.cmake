@@ -4,7 +4,7 @@ function(stopwatch_bake_assets target python main_dir)
     set(images
         alarm_icon go_home_guide icon_badge icon_bat_lightning icon_clock icon_fft icon_imu
         icon_indicator_left icon_indicator_right icon_lucky_wheel icon_setup icon_stopwatch
-        icon_watch_face icon_fluidbox
+        icon_watch_face icon_fluidbox icon_pet
         watch_face/classic/classic_hour_hand watch_face/classic/classic_minute_hand
         watch_face/classic/classic_second_hand)
     foreach(digit RANGE 0 9)
