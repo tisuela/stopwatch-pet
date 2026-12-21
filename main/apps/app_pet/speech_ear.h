@@ -32,6 +32,11 @@ public:
     {
         _flush.store(true);
     }
+    // Audio waiting to be recognized, in ms (0 when caught up). Safe from any task.
+    uint32_t backlogMs() const
+    {
+        return _backlog_ms.load(std::memory_order_relaxed);
+    }
     // Latest result, once.
     Heard poll();
 
@@ -50,7 +55,8 @@ private:
     StreamBufferHandle_t _stream = nullptr;
     StaticStreamBuffer_t _stream_ctl{};
     uint8_t* _stream_mem = nullptr;
-    std::atomic<uint32_t> _dropped{0};  // feed() calls that didn't fit
+    std::atomic<uint32_t> _dropped{0};
+    std::atomic<uint32_t> _backlog_ms{0};  // feed() calls that didn't fit
     TaskHandle_t _task           = nullptr;
     SemaphoreHandle_t _done      = nullptr;
 

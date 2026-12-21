@@ -34,6 +34,8 @@ constexpr float kHaloRadius  = 150.0f;
 constexpr float kTreatRadius = 16.0f;
 constexpr int kImuHz         = 100;
 constexpr int kRenderHz      = 30;
+constexpr int kRenderBusyHz  = 10;   // while the speech recognizer has a backlog
+constexpr int kTickHz        = 200;  // onRunning: input, physics, brain
 constexpr int kBrainHz       = 20;
 constexpr int64_t kSaveEveryUs = 120LL * 1000 * 1000;
 constexpr size_t kMicBlock   = 256;  // 5.8 ms @ 44.1 kHz
@@ -181,6 +183,27 @@ void AppPet::onClose()
 /* -------------------------------------------------------------------------- */
 
 void AppPet::onRunning()
+{
+    // The main loop calls us every 1 ms on the same core as the speech recognizer; 200 Hz is
+    // plenty for input and physics and leaves that core to the recognizer.
+    const int64_t tick_start = esp_timer_get_time();
+    if (tick_start < _next_tick_us) return;
+    _next_tick_us = tick_start + 1000000 / kTickHz;
+    tick();
+    _tick_busy_us += esp_timer_get_time() - tick_start;
+    _ticks++;
+    if (tick_start >= _next_tick_log) {
+        if (_next_tick_log) {
+            mclog::tagInfo("Pet-Tick", "{} ticks, cpu {:.1f}%, speech backlog {} ms", _ticks,
+                           _tick_busy_us / 50000.0f, _ear.backlogMs());
+        }
+        _ticks        = 0;
+        _tick_busy_us = 0;
+        _next_tick_log = tick_start + 5000000;
+    }
+}
+
+void AppPet::tick()
 {
     auto& hal       = GetHAL();
     const auto key  = _keys ? _keys->update() : input::KeyEvent::None;
@@ -697,7 +720,8 @@ void AppPet::renderLoop()
     uint8_t mood     = 255;
     uint32_t say_seq = 0;
     bool looking     = false;
-    const int64_t period = 1000000 / kRenderHz;
+    const int64_t period      = 1000000 / kRenderHz;
+    const int64_t busy_period = 1000000 / kRenderBusyHz;
     int64_t next         = esp_timer_get_time();
     int64_t next_log     = next + 2000000;
     int frames           = 0;
@@ -709,7 +733,8 @@ void AppPet::renderLoop()
             vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS((next - now) / 1000)));
             continue;
         }
-        next = now + period;
+        // Rendering competes with the recognizer for PSRAM bandwidth: ease off while it catches up.
+        next = now + (_ear.backlogMs() > 250 ? busy_period : period);
 
         Frame f;
         portENTER_CRITICAL(&_frame_lock);

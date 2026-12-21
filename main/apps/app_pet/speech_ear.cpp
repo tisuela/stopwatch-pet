@@ -21,6 +21,9 @@ extern "C" {
 namespace {
 constexpr const char* kTag      = "Pet-Speech";
 constexpr int kDurationMs       = 6000;    // MultiNet segment before it times out and resets
+// MultiNet discards guesses below its own threshold (results never scored under ~0.14).
+// The user prefers an eager pet over a deaf one, so let near misses through.
+constexpr float kDetThreshold   = 0.08f;
 constexpr std::size_t kStreamSz = 96000;   // bytes: 3 s of 16 kHz audio (PSRAM), so a
                                            // burst of speech never drops audio while the
                                            // decoder catches up
@@ -102,6 +105,11 @@ bool SpeechEar::begin(int core)
         }
     }
 
+    if (mn->set_det_threshold) {
+        mn->set_det_threshold(md, kDetThreshold);
+        mclog::tagInfo(kTag, "detection threshold {:.2f}", kDetThreshold);
+    }
+
     _models = models;
     _mn     = mn;
     _md     = md;
@@ -151,6 +159,7 @@ void SpeechEar::end()
     _stream = nullptr;
     _done   = nullptr;
     _ready  = false;
+    _backlog_ms.store(0);
 }
 
 void SpeechEar::feed(const int16_t* pcm, std::size_t count)
@@ -202,7 +211,9 @@ void SpeechEar::loop()
         const esp_mn_state_t st = mn->detect(md, buf.data());
         busy_us += esp_timer_get_time() - t0;
         chunks++;
-        if (xStreamBufferBytesAvailable(_stream) > 16000) behind++;  // > 0.5 s backlog
+        const std::size_t pending = xStreamBufferBytesAvailable(_stream);
+        _backlog_ms.store(pending / 32, std::memory_order_relaxed);  // 32 bytes per ms at 16 kHz
+        if (pending > 16000) behind++;                                // > 0.5 s backlog
 
         if (st == ESP_MN_STATE_DETECTED) {
             esp_mn_results_t* r = mn->get_results(md);

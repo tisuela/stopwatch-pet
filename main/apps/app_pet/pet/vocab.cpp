@@ -92,7 +92,7 @@ const Phrase kPhrases[] = {
     // name
     {kName, "what's your name"}, {kName, "what is your name"}, {kName, "who are you"},
     {kName, "tell me your name"}, {kName, "do you have a name"}, {kName, "what are you"},
-    {kName, "introduce yourself"},
+    {kName, "introduce yourself"}, {kName, "what do i call you"}, {kName, "what should i call you"}, {kName, "your name"}, {kName, "tell me who you are"},
     // how are you
     {kHowAreYou, "how are you"}, {kHowAreYou, "how are you doing"}, {kHowAreYou, "how do you feel"},
     {kHowAreYou, "are you okay"}, {kHowAreYou, "how's it going"}, {kHowAreYou, "are you happy"},
@@ -101,11 +101,11 @@ const Phrase kPhrases[] = {
     {kLove, "i love you"}, {kLove, "love you"}, {kLove, "love you pip"}, {kLove, "i love you pip"},
     {kLove, "i like you"}, {kLove, "you're the best"}, {kLove, "i missed you"}, {kLove, "give me a kiss"},
     {kLove, "give me a hug"}, {kLove, "hug"}, {kLove, "big hug"}, {kLove, "you're my favorite"},
-    {kLove, "i adore you"},
+    {kLove, "i adore you"}, {kLove, "love ya"}, {kLove, "i love you so much"}, {kLove, "i love you buddy"}, {kLove, "i really love you"}, {kLove, "love you so much"},
     // good / bad pet
     {kGoodPet, "good boy"}, {kGoodPet, "good girl"}, {kGoodPet, "good job"}, {kGoodPet, "good pip"},
     {kGoodPet, "well done"}, {kGoodPet, "nice job"}, {kGoodPet, "great job"}, {kGoodPet, "way to go"},
-    {kGoodPet, "i'm proud of you"}, {kGoodPet, "you did it"}, {kGoodPet, "nice work"}, {kGoodPet, "awesome job"},
+    {kGoodPet, "i'm proud of you"}, {kGoodPet, "you did it"}, {kGoodPet, "nice work"}, {kGoodPet, "awesome job"}, {kGoodPet, "who's a good boy"}, {kGoodPet, "you're a good boy"}, {kGoodPet, "such a good boy"}, {kGoodPet, "good boy pip"}, {kGoodPet, "you're a good girl"}, {kGoodPet, "what a good boy"},
     {kBadPet, "bad boy"}, {kBadPet, "bad girl"}, {kBadPet, "bad pip"}, {kBadPet, "naughty"},
     {kBadPet, "shame on you"}, {kBadPet, "you're bad"}, {kBadPet, "stop it"}, {kBadPet, "don't do that"},
     {kBadPet, "cut it out"},
@@ -140,7 +140,7 @@ const Phrase kPhrases[] = {
     {kWakeUp, "get up"}, {kWakeUp, "up and at them"},
     // tricks
     {kDance, "dance"}, {kDance, "dance for me"}, {kDance, "let's dance"}, {kDance, "can you dance"},
-    {kDance, "show me your moves"}, {kDance, "dance party"}, {kDance, "do a dance"}, {kDance, "bust a move"},
+    {kDance, "show me your moves"}, {kDance, "dance party"}, {kDance, "do a dance"}, {kDance, "bust a move"}, {kDance, "dance pip"}, {kDance, "pip dance"}, {kDance, "time to dance"}, {kDance, "start dancing"}, {kDance, "go dance"}, {kDance, "dance with me"}, {kDance, "can you dance for me"},
     {kSing, "sing"}, {kSing, "sing a song"}, {kSing, "sing for me"}, {kSing, "can you sing"},
     {kSing, "sing something"}, {kSing, "la la la"},
     {kJump, "jump"}, {kJump, "jump up"}, {kJump, "jump for me"}, {kJump, "can you jump"},

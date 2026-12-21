@@ -75,6 +75,10 @@ private:
     int64_t _last_us        = 0;
     int64_t _next_imu_us    = 0;
     int64_t _next_brain_us  = 0;
+    int64_t _next_tick_us   = 0;  // onRunning work is throttled to kTickHz
+    int64_t _tick_busy_us   = 0;  // CPU spent in onRunning since the last log
+    uint32_t _ticks         = 0;
+    int64_t _next_tick_log  = 0;
     int64_t _next_save_us   = 0;
     float _hx = 0, _hy = 0;  // high-pass accel (g)
     bool _treat_active      = false;
@@ -105,6 +109,7 @@ private:
     void audioLoop();
     void drawFrame(const Frame& f);
 
+    void tick();  // one onRunning step at kTickHz
     void updateTouch(uint32_t nowMs);
     void spawnTreat(uint32_t nowMs);
     void playVoice(pet::Voice voice, uint32_t ms);
