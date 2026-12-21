@@ -11,11 +11,31 @@
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
 #include "model_path.h"
+extern "C" {
+#include "flite_g2p.h"  // header lacks C++ guards
+}
+
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 constexpr const char* kTag      = "Pet-Speech";
 constexpr int kDurationMs       = 6000;    // MultiNet segment before it times out and resets
 constexpr std::size_t kStreamSz = 16000;   // bytes: 0.5 s of 16 kHz audio
+
+// Compare phoneme strings ignoring leading/trailing spaces.
+bool samePhonemes(const char* a, const char* b)
+{
+    auto trim = [](const char*& s, std::size_t& n) {
+        while (*s == ' ') ++s;
+        n = std::strlen(s);
+        while (n && s[n - 1] == ' ') --n;
+    };
+    std::size_t na, nb;
+    trim(a, na);
+    trim(b, nb);
+    return na == nb && std::strncmp(a, b, na) == 0;
+}
 }  // namespace
 
 bool SpeechEar::begin(int core)
@@ -46,10 +66,33 @@ bool SpeechEar::begin(int core)
 
     esp_mn_commands_alloc(mn, md);
     esp_mn_commands_clear();
+    // Prefer dictionary pronunciations (generated offline); fall back to the chip's own
+    // letter-to-sound rules if the table doesn't match the phrase list.
+    int by_dict = 0, by_rules = 0, differ = 0;
     for (std::size_t i = 0; i < pet::kPhraseCount; ++i) {
-        // Command IDs must start at 1; encode intent + 1.
-        esp_mn_commands_add(pet::kPhrases[i].intent + 1, pet::kPhrases[i].text);
+        const char* text = pet::kPhrases[i].text;
+        const int id     = pet::kPhrases[i].intent + 1;  // command IDs must start at 1
+        const char* ph   = (i < pet::kPhrasePhonemeCount && std::strcmp(pet::kPhrasePhonemes[i].text, text) == 0)
+                               ? pet::kPhrasePhonemes[i].phonemes
+                               : nullptr;
+        if (ph) {
+            if (char* rules = flite_g2p(text, 1)) {
+                if (!samePhonemes(rules, ph)) {
+                    differ++;
+                    mclog::tagInfo(kTag, "pron \"{}\": rules \"{}\" -> dict \"{}\"", text, rules, ph);
+                }
+                free(rules);
+            }
+            if (esp_mn_commands_phoneme_add(id, text, ph) == ESP_OK) {
+                by_dict++;
+                continue;
+            }
+            mclog::tagWarn(kTag, "dict pronunciation rejected: \"{}\" ({})", text, ph);
+        }
+        if (esp_mn_commands_add(id, text) == ESP_OK) by_rules++;
     }
+    mclog::tagInfo(kTag, "pronunciations: {} dictionary ({} differ from rules), {} rules-only", by_dict, differ,
+                   by_rules);
     esp_mn_error_t* err = esp_mn_commands_update();
     if (err) {
         for (int i = 0; i < err->num; ++i) {

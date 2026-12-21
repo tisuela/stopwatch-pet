@@ -71,6 +71,15 @@ extern const std::size_t kIntentCount;
 extern const Phrase kPhrases[];
 extern const std::size_t kPhraseCount;
 
+// Dictionary pronunciations for kPhrases, same order (generated: vocab_phonemes.cpp).
+// `text` repeats the phrase so a stale table can be detected.
+struct PhrasePhonemes {
+    const char* text;
+    const char* phonemes;  // MultiNet7 English alphabet
+};
+extern const PhrasePhonemes kPhrasePhonemes[];
+extern const std::size_t kPhrasePhonemeCount;
+
 // Placeholder for "{name}" in lines: the pet's name.
 constexpr const char* kPetName = "pip";
 

@@ -5,6 +5,7 @@
 #include "../../main/apps/app_pet/pet/hearing.h"
 #include "../../main/apps/app_pet/pet/motion.h"
 #include "../../main/apps/app_pet/pet/resample.h"
+#include "../../main/apps/app_pet/pet/speech_gain.h"
 #include "../../main/apps/app_pet/pet/vocab.h"
 
 #include <cctype>
@@ -467,6 +468,50 @@ static void testResampler()
     CHECK(rms_stop < rms_pass * 0.05, "12 kHz (above new Nyquist) is filtered out (%.0f vs %.0f)", rms_stop, rms_pass);
 }
 
+static void testPhonemes()
+{
+    std::printf("phonemes\n");
+    CHECK(kPhrasePhonemeCount == kPhraseCount,
+          "phoneme table matches phrase count (%zu vs %zu): re-run tools/esp_sr/gen_phonemes.py", kPhrasePhonemeCount,
+          kPhraseCount);
+    // The MultiNet7 English alphabet, as mapped by esp-sr tool/multinet_g2p.py.
+    const std::string alphabet = "abcdefghijklmnopqrstuvwBDFGKLMNPRSTVWYZ ";
+    int stale = 0, bad = 0;
+    for (std::size_t i = 0; i < kPhraseCount && i < kPhrasePhonemeCount; ++i) {
+        if (std::strcmp(kPhrases[i].text, kPhrasePhonemes[i].text) != 0) {
+            if (!stale++) std::printf("    first stale entry %zu: \"%s\" vs \"%s\"\n", i, kPhrases[i].text,
+                                      kPhrasePhonemes[i].text);
+        }
+        const std::string ph = kPhrasePhonemes[i].phonemes;
+        if (ph.empty() || ph.find_first_not_of(alphabet) != std::string::npos) bad++;
+    }
+    CHECK(stale == 0, "phoneme table in phrase order (%d stale): re-run gen_phonemes.py", stale);
+    CHECK(bad == 0, "phoneme strings use only the MultiNet alphabet (%d bad)", bad);
+}
+
+static void testSpeechGain()
+{
+    std::printf("speech gain\n");
+    SpeechGain g;
+    int16_t quiet[3] = {100, -100, 0};
+    g.process(quiet, 3);
+    CHECK(std::abs(quiet[0] - 600) <= 1 && std::abs(quiet[1] + 600) <= 1 && quiet[2] == 0,
+          "quiet speech gets x6, sign kept (%d %d %d)", quiet[0], quiet[1], quiet[2]);
+    // Sweep the whole input range: output must be monotonic and never wrap.
+    int16_t prev = -32768;
+    bool mono = true;
+    for (int x = -32768; x <= 32767; x += 7) {
+        int16_t v = static_cast<int16_t>(x);
+        g.process(&v, 1);
+        if (v < prev) mono = false;
+        prev = v;
+    }
+    CHECK(mono, "limiter is monotonic with no wrap-around");
+    int16_t loud[2] = {32767, -32768};
+    g.process(loud, 2);
+    CHECK(loud[0] > 30000 && loud[1] < -30000, "full-scale input saturates smoothly (%d %d)", loud[0], loud[1]);
+}
+
 int main()
 {
     testMotion();
@@ -476,6 +521,8 @@ int main()
     testVocab();
     testHeard();
     testResampler();
+    testPhonemes();
+    testSpeechGain();
     std::printf(g_fail ? "\n%d FAILED\n" : "\nall passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

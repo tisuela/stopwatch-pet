@@ -7,6 +7,7 @@
  */
 #include "app_pet.h"
 #include "pet/resample.h"
+#include "pet/speech_gain.h"
 
 #include <icon_pet.h>
 #include <hal/hal.h>
@@ -548,6 +549,7 @@ void AppPet::audioLoop()
     pet::Resampler resampler;
     resampler.init(static_cast<float>(GetHAL().getAudioSampleRate()), 16000.0f);
     std::vector<int16_t> sr_block(kMicBlock);
+    const pet::SpeechGain sr_gain;  // speech path only; Hearing keeps the raw levels it was tuned on
     bool was_holdoff = false;
     uint32_t applied_holdoff = 0;
     uint32_t next_log        = 0;
@@ -568,7 +570,11 @@ void AppPet::audioLoop()
         // (so it doesn't hear itself) and reset the decoder afterwards.
         const bool in_holdoff = ms < ho;
         const std::size_t n16 = resampler.process(block.data(), block.size(), sr_block.data(), sr_block.size());
-        if (in_holdoff) std::fill(sr_block.begin(), sr_block.begin() + n16, 0);
+        if (in_holdoff) {
+            std::fill(sr_block.begin(), sr_block.begin() + n16, 0);
+        } else {
+            sr_gain.process(sr_block.data(), n16);
+        }
         if (was_holdoff && !in_holdoff) _ear.flush();
         was_holdoff = in_holdoff;
         _ear.feed(sr_block.data(), n16);
