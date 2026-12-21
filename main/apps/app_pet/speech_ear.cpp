@@ -21,7 +21,9 @@ extern "C" {
 namespace {
 constexpr const char* kTag      = "Pet-Speech";
 constexpr int kDurationMs       = 6000;    // MultiNet segment before it times out and resets
-constexpr std::size_t kStreamSz = 16000;   // bytes: 0.5 s of 16 kHz audio
+constexpr std::size_t kStreamSz = 96000;   // bytes: 3 s of 16 kHz audio (PSRAM), so a
+                                           // burst of speech never drops audio while the
+                                           // decoder catches up
 
 // Compare phoneme strings ignoring leading/trailing spaces.
 bool samePhonemes(const char* a, const char* b)
@@ -109,7 +111,10 @@ bool SpeechEar::begin(int core)
                    heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024,
                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
 
-    _stream = xStreamBufferCreate(kStreamSz, _chunk * sizeof(int16_t));
+    _stream_mem = static_cast<uint8_t*>(heap_caps_malloc(kStreamSz + 1, MALLOC_CAP_SPIRAM));
+    if (_stream_mem) {
+        _stream = xStreamBufferCreateStatic(kStreamSz, _chunk * sizeof(int16_t), _stream_mem, &_stream_ctl);
+    }
     _done   = xSemaphoreCreateBinary();
     _running.store(true);
     if (!_stream || !_done || xTaskCreatePinnedToCore(entry, "pet-speech", 6144, this, 1, &_task, core) != pdPASS) {
@@ -140,6 +145,8 @@ void SpeechEar::end()
         _models = nullptr;
     }
     if (_stream) vStreamBufferDelete(_stream);
+    if (_stream_mem) heap_caps_free(_stream_mem);
+    _stream_mem = nullptr;
     if (_done) vSemaphoreDelete(_done);
     _stream = nullptr;
     _done   = nullptr;
@@ -150,7 +157,8 @@ void SpeechEar::feed(const int16_t* pcm, std::size_t count)
 {
     if (!_ready) return;
     // If the recognizer falls behind, drop audio rather than block the mic task.
-    xStreamBufferSend(_stream, pcm, count * sizeof(int16_t), 0);
+    const std::size_t bytes = count * sizeof(int16_t);
+    if (xStreamBufferSend(_stream, pcm, bytes, 0) < bytes) _dropped.fetch_add(1);
 }
 
 SpeechEar::Heard SpeechEar::poll()
@@ -194,7 +202,7 @@ void SpeechEar::loop()
         const esp_mn_state_t st = mn->detect(md, buf.data());
         busy_us += esp_timer_get_time() - t0;
         chunks++;
-        if (xStreamBufferBytesAvailable(_stream) > kStreamSz / 2) behind++;
+        if (xStreamBufferBytesAvailable(_stream) > 16000) behind++;  // > 0.5 s backlog
 
         if (st == ESP_MN_STATE_DETECTED) {
             esp_mn_results_t* r = mn->get_results(md);
@@ -221,7 +229,8 @@ void SpeechEar::loop()
         if (now >= next_log) {
             // CPU share: chunk duration is _chunk / 16 kHz.
             const float load = chunks ? (busy_us / 1000.0f) / (chunks * _chunk / 16.0f) : 0;
-            mclog::tagInfo(kTag, "load {:.0f}% chunks {} behind {}", load * 100, chunks, behind);
+            mclog::tagInfo(kTag, "load {:.0f}% chunks {} behind {} backlog {} ms dropped {}", load * 100, chunks,
+                           behind, xStreamBufferBytesAvailable(_stream) / 32, _dropped.exchange(0));
             chunks = behind = 0;
             busy_us  = 0;
             next_log = now + 5000000;

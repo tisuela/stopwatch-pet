@@ -48,6 +48,9 @@ private:
     std::atomic<int> _heard_intent{-1};
     std::atomic<float> _heard_prob{0};
     StreamBufferHandle_t _stream = nullptr;
+    StaticStreamBuffer_t _stream_ctl{};
+    uint8_t* _stream_mem = nullptr;
+    std::atomic<uint32_t> _dropped{0};  // feed() calls that didn't fit
     TaskHandle_t _task           = nullptr;
     SemaphoreHandle_t _done      = nullptr;
 
