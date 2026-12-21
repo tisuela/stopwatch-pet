@@ -4,6 +4,13 @@
 #include "../../main/apps/app_pet/pet/brain.h"
 #include "../../main/apps/app_pet/pet/hearing.h"
 #include "../../main/apps/app_pet/pet/motion.h"
+#include "../../main/apps/app_pet/pet/resample.h"
+#include "../../main/apps/app_pet/pet/vocab.h"
+
+#include <cctype>
+#include <cstring>
+#include <set>
+#include <string>
 
 #include <cmath>
 #include <cstdio>
@@ -338,12 +345,137 @@ static void testBrain()
     }
 }
 
+/* ---------------------------------- speech -------------------------------- */
+static void testVocab()
+{
+    std::printf("vocab\n");
+    CHECK(kPhraseCount <= 400, "phrase count %zu within MultiNet limit (400)", kPhraseCount);
+    std::set<std::string> seen;
+    std::vector<int> per(kIntentCount, 0);
+    int bad_text = 0, dupes = 0, bad_intent = 0;
+    for (std::size_t i = 0; i < kPhraseCount; ++i) {
+        const std::string t = kPhrases[i].text;
+        if (t.size() < 2 || t.size() > 63) bad_text++;
+        for (char c : t)
+            if (!(std::islower(static_cast<unsigned char>(c)) || c == ' ' || c == '\'')) bad_text++;
+        if (!seen.insert(t).second) {
+            dupes++;
+            std::printf("    duplicate: %s\n", t.c_str());
+        }
+        if (kPhrases[i].intent >= kIntentCount) bad_intent++;
+        else per[kPhrases[i].intent]++;
+    }
+    CHECK(bad_text == 0, "phrases are lowercase ascii, 2..63 chars");
+    CHECK(dupes == 0, "no duplicate phrases");
+    CHECK(bad_intent == 0, "every phrase maps to an intent");
+    int orphan = 0;
+    for (std::size_t i = 0; i < kIntentCount; ++i)
+        if (per[i] == 0) orphan++, std::printf("    no phrase for intent %s\n", kIntents[i].name);
+    CHECK(orphan == 0, "every intent has a phrase (%zu intents)", kIntentCount);
+    int long_lines = 0;
+    for (std::size_t i = 0; i < kIntentCount; ++i)
+        for (const char* l : kIntents[i].lines)
+            if (l && (std::strlen(l) > 16 || std::any_of(l, l + std::strlen(l), [](char c) { return (unsigned char)c > 126; })))
+                long_lines++, std::printf("    line too long / non-ascii: %s\n", l);
+    CHECK(long_lines == 0, "speech lines fit the bubble (<=16 ascii chars)");
+}
+
+static int intentIndex(const char* name)
+{
+    for (std::size_t i = 0; i < kIntentCount; ++i)
+        if (std::strcmp(kIntents[i].name, name) == 0) return static_cast<int>(i);
+    return -1;
+}
+
+static void testHeard()
+{
+    std::printf("heard\n");
+    Context ctx;
+    {
+        Brain br;
+        uint32_t t = 1000;
+        br.begin(t);
+        br.heard(intentIndex("hello"), t);
+        Output o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.mood == Mood::Happy && o.voice == Voice::Hello && o.say && o.hop > 0, "hello → happy, voice, line, hop");
+        o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.voice == Voice::None && !o.say, "voice and line are one-shot");
+
+        br.heard(intentIndex("dance"), t);
+        o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.dance && o.action == Action::Dance, "\"dance\" dances without music");
+        for (int i = 0; i < 120; ++i) o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(!o.dance, "voice dance stops after a few seconds");
+
+        br.heard(intentIndex("sleep"), t);
+        for (int i = 0; i < 100; ++i) o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.sleeping, "\"go to sleep\" sleeps even with full energy");
+        br.heard(intentIndex("cute"), t);
+        o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.sleeping && o.mood == Mood::Sleep, "compliment doesn't wake it");
+        br.heard(intentIndex("wake_up"), t);
+        o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(!o.sleeping && o.mood == Mood::Surprised, "\"wake up\" wakes it");
+    }
+    {
+        Brain br;
+        uint32_t t = 1000;
+        br.begin(t);
+        SaveData d;
+        d.stats.fullness  = 10;
+        d.stats.energy    = 80;
+        d.stats.happiness = 60;
+        br.load(d, 0);
+        br.heard(intentIndex("hungry"), t);
+        Output o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.say && std::string(o.say) == "starving!!" && o.action == Action::ShowStats, "\"are you hungry\" answers from stats (%s)", o.say ? o.say : "-");
+        br.heard(intentIndex("how_are_you"), t);
+        o = br.tick(t += 50, 0.05f, ctx);
+        CHECK(o.say && std::string(o.say) == "hungry :(", "\"how are you\" reflects hunger");
+    }
+}
+
+static void testResampler()
+{
+    std::printf("resampler\n");
+    auto run = [](float freq, std::vector<int16_t>& out) {
+        Resampler rs;
+        rs.init(44100, 16000);
+        std::vector<int16_t> in(44100);
+        for (std::size_t i = 0; i < in.size(); ++i) in[i] = static_cast<int16_t>(10000 * std::sin(2 * M_PI * freq * i / 44100.0));
+        out.assign(20000, 0);
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < in.size(); i += 256) n += rs.process(&in[i], std::min<std::size_t>(256, in.size() - i), &out[n], out.size() - n);
+        out.resize(n);
+    };
+    std::vector<int16_t> o;
+    run(1000, o);
+    CHECK(o.size() > 15950 && o.size() <= 16000, "1 s in → ~16000 samples out (%zu)", o.size());
+    double cos_s = 0, sin_s = 0, pw = 0;
+    for (std::size_t i = 200; i < o.size(); ++i) {
+        cos_s += o[i] * std::cos(2 * M_PI * 1000 * i / 16000.0);
+        sin_s += o[i] * std::sin(2 * M_PI * 1000 * i / 16000.0);
+        pw += double(o[i]) * o[i];
+    }
+    const double tone = 2 * (cos_s * cos_s + sin_s * sin_s) / (o.size() - 200) / pw;
+    CHECK(tone > 0.97, "1 kHz stays a clean 1 kHz (%.3f of power)", tone);
+    double rms_pass = std::sqrt(pw / (o.size() - 200));
+    run(12000, o);
+    double pw2 = 0;
+    for (std::size_t i = 200; i < o.size(); ++i) pw2 += double(o[i]) * o[i];
+    const double rms_stop = std::sqrt(pw2 / (o.size() - 200));
+    CHECK(rms_stop < rms_pass * 0.05, "12 kHz (above new Nyquist) is filtered out (%.0f vs %.0f)", rms_stop, rms_pass);
+}
+
 int main()
 {
     testMotion();
     testHearing();
     testBody();
     testBrain();
+    testVocab();
+    testHeard();
+    testResampler();
     std::printf(g_fail ? "\n%d FAILED\n" : "\nall passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

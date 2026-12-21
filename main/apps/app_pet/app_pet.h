@@ -11,6 +11,7 @@
 #include "pet/brain.h"
 #include "pet/hearing.h"
 #include "pet/motion.h"
+#include "speech_ear.h"
 
 #include <apps/common/key_manager/key_manager.h>
 #include <mooncake.h>
@@ -35,6 +36,7 @@ public:
         uint8_t mood       = 0;
         bool sleeping      = false;
         bool dancing       = false;
+        bool spinning      = false;  // full clear + no clip while rotated
         float beatPhase    = 0;
         bool lookActive    = false;
         float lookX = 0, lookY = 0;
@@ -87,6 +89,10 @@ private:
     uint32_t _next_imu_log  = 0;
     float _last_phase       = 0;
     pet::Output _out;
+    SpeechEar _ear;
+    // voice-triggered action animations (ms timestamps)
+    uint32_t _spin_t0 = 0, _shiver_until = 0, _nod_until = 0, _headshake_until = 0, _wiggle_until = 0,
+             _home_until = 0;
     char _say_buf[17]       = {};
     uint16_t _say_ms        = 0;
     uint32_t _say_seq       = 0;
@@ -101,6 +107,8 @@ private:
 
     void updateTouch(uint32_t nowMs);
     void spawnTreat(uint32_t nowMs);
+    void playVoice(pet::Voice voice, uint32_t ms);
+    void doAction(pet::Action action, uint32_t ms);
     void playChirp(pet::Chirp chirp, uint32_t nowMs);
     void loadState();
     void saveState();

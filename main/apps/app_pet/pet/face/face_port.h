@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#include <type_traits>
+
 #include <M5GFX.h>
 #include <esp_random.h>
 #include <esp_timer.h>
@@ -38,12 +40,12 @@ inline TamafiSerialStub Serial;  // C++17 inline variable: no unused warning
 
 // Arduino's min/max are macros that accept mixed argument types; std::min/max don't.
 template <typename A, typename B>
-constexpr auto min(A a, B b) -> decltype(a < b ? a : b)
+constexpr std::common_type_t<A, B> min(A a, B b)  // by value: decltype(a<b?a:b) would be a dangling A&
 {
     return b < a ? b : a;
 }
 template <typename A, typename B>
-constexpr auto max(A a, B b) -> decltype(a < b ? a : b)
+constexpr std::common_type_t<A, B> max(A a, B b)
 {
     return a < b ? b : a;
 }

@@ -1,4 +1,7 @@
 #include "brain.h"
+
+#include <cstdio>
+#include <string_view>
 #include <algorithm>
 #include <cstdlib>
 
@@ -188,12 +191,12 @@ Output Brain::tick(uint32_t nowMs, float dt, const Context& ctx)
         _chirp    = Chirp::Yawn;
         say("so sleepy..");
     }
-    if (_sleeping && !_sleep_forced && _s.energy > 70) wake(nowMs, false);
+    if (_sleeping && !_sleep_forced && _s.energy > 70 && nowMs >= _sleep_hold_until) wake(nowMs, false);
 
     // ---- choose mood ----
     Output out;
     out.sleeping = _sleeping;
-    out.dance    = ctx.music && !_sleeping;
+    out.dance    = (ctx.music || nowMs < _dance_until) && !_sleeping;
 
     // Baseline (non-reaction) mood, with hysteresis so flickery inputs like
     // "hearing" don't restart the face animation several times a second.
@@ -245,11 +248,96 @@ Output Brain::tick(uint32_t nowMs, float dt, const Context& ctx)
     out.chirp        = _chirp;
     out.buzzMs       = _buzz_ms;
     out.buzzStrength = _buzz_str;
+    out.voice        = _voice;
+    out.action       = _action;
+    _voice           = Voice::None;
+    _action          = Action::None;
     _say             = nullptr;
     _hop             = 0;
     _chirp           = Chirp::None;
     _buzz_ms         = 0;
     return out;
+}
+
+void Brain::heard(uint8_t intent, uint32_t nowMs)
+{
+    if (intent >= kIntentCount) return;
+    const Intent& in = kIntents[intent];
+    _last_input      = nowMs;
+
+    const bool wakes = in.action == Action::Wake || in.voice == Voice::Hello || in.action == Action::Treat ||
+                       in.action == Action::Dance || in.action == Action::BigHop;
+    if (_sleeping) {
+        if (_sleep_forced || !wakes) {  // face-down, or a phrase that shouldn't wake it: mumble
+            if (nowMs >= _react_until) {
+                say("mm.. zzz", 1200);
+                react(Mood::Sleep, nowMs, 1200, 1);
+            }
+            return;
+        }
+        _sleeping         = false;
+        _sleep_hold_until = 0;
+    }
+
+    react(in.mood, nowMs, in.moodMs, 3);
+    _voice  = in.voice;
+    _action = in.action;
+    _s.happiness = clamp100(_s.happiness + in.happiness);
+    _s.energy    = clamp100(_s.energy + in.energy);
+
+    // Pick one of the canned lines at random.
+    int n = 0;
+    while (n < 3 && in.lines[n]) ++n;
+    if (n > 0) say(in.lines[std::rand() % n], std::max<uint16_t>(1600, in.moodMs));
+
+    // Questions answered from the pet's actual state.
+    const std::string_view name = in.name;
+    if (name == "how_are_you") {
+        const char* l;
+        Mood m;
+        if (_s.fullness < 25) l = "hungry :(", m = Mood::Sad;
+        else if (_s.energy < 25) l = "sleepy...", m = Mood::Bored;
+        else if (_s.happiness < 30) l = "lonely...", m = Mood::Sad;
+        else if (_s.happiness > 75) l = "super happy!", m = Mood::Happy;
+        else l = "i'm good!", m = Mood::Happy;
+        react(m, nowMs, in.moodMs, 3);
+        _voice = (m == Mood::Happy) ? Voice::Happy : Voice::Sad;
+        say(l, 2000);
+    } else if (name == "hungry") {
+        const bool hungry = _s.fullness < 60;
+        react(hungry ? Mood::Sad : Mood::Happy, nowMs, in.moodMs, 3);
+        _voice = hungry ? Voice::Yes : Voice::No;
+        say(hungry ? (_s.fullness < 25 ? "starving!!" : "a little...") : "nope, full!", 2000);
+    } else if (name == "tired") {
+        const bool tired = _s.energy < 50;
+        react(tired ? Mood::Bored : Mood::Excited, nowMs, in.moodMs, 3);
+        _voice = tired ? Voice::Sleepy : Voice::No;
+        say(tired ? "*yawn* yes.." : "nope! wide awake", 2000);
+    } else if (name == "stats") {
+        std::snprintf(_line, sizeof(_line), "food %d joy %d", static_cast<int>(_s.fullness),
+                      static_cast<int>(_s.happiness));
+        say(_line, 2400);
+    }
+
+    switch (in.action) {
+        case Action::Sleep:
+            _sleeping         = true;
+            _sleep_forced     = false;
+            _sleep_at         = nowMs;
+            _sleep_hold_until = nowMs + 90000;
+            break;
+        case Action::Dance:
+            _dance_until = nowMs + 5000;
+            break;
+        case Action::Hop:
+            _hop = 0.8f;
+            break;
+        case Action::BigHop:
+            _hop = 1.4f;
+            break;
+        default:
+            break;
+    }
 }
 
 }  // namespace pet

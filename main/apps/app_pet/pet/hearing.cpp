@@ -42,9 +42,9 @@ bool Hearing::evaluateMusic(uint32_t nowMs)
         const uint32_t t = _onsets[(_onset_head + _onsets.size() - _onset_count + i) % _onsets.size()];
         if (nowMs - t <= _t.musicWindowMs) times[n++] = t;
     }
-    if (n < _t.musicMinOnsets) return false;
+    if (n < _t.musicMinOnsets || n < 2) return false;
 
-    float iois[11];
+    float iois[11] = {};
     int m = 0;
     for (int i = 1; i < n; ++i) iois[m++] = static_cast<float>(times[i] - times[i - 1]);
     std::sort(iois, iois + m);

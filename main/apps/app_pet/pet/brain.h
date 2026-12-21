@@ -11,6 +11,8 @@
 
 #include <cstdint>
 
+#include "vocab.h"
+
 namespace pet {
 
 // Same order/meaning as TamafiMood so the app can cast directly.
@@ -52,6 +54,8 @@ struct Output {
     uint8_t buzzStrength = 0;
     bool dance      = false;    // bob to the beat
     bool sleeping   = false;
+    Voice voice     = Voice::None;    // creature voice line (once)
+    Action action   = Action::None;   // extra action for the app (once)
 };
 
 struct Context {
@@ -73,6 +77,8 @@ public:
     SaveData save(int64_t nowUnix) const;
 
     void stimulus(Stimulus s, uint32_t nowMs, float strength = 1.0f);
+    // A phrase from kPhrases was recognized (intent = index into kIntents).
+    void heard(uint8_t intent, uint32_t nowMs);
     Output tick(uint32_t nowMs, float dt, const Context& ctx);
 
     const Stats& stats() const
@@ -113,6 +119,12 @@ private:
     Chirp _chirp       = Chirp::None;
     uint16_t _buzz_ms  = 0;
     uint8_t _buzz_str  = 0;
+
+    Voice _voice       = Voice::None;
+    Action _action     = Action::None;
+    uint32_t _dance_until = 0;      // voice-requested dancing
+    uint32_t _sleep_hold_until = 0; // "go to sleep": don't auto-wake before this
+    char _line[24]     = {};        // generated speech line (stats answers)
 
     uint32_t _shake_times[3] = {};
     uint8_t _shake_head      = 0;

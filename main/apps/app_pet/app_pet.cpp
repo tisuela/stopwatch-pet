@@ -6,6 +6,7 @@
  *  - audio task: mic PCM → pet::Hearing (clap / listening / music)
  */
 #include "app_pet.h"
+#include "pet/resample.h"
 
 #include <icon_pet.h>
 #include <hal/hal.h>
@@ -157,6 +158,7 @@ void AppPet::onOpen()
     _next_save_us                             = now + kSaveEveryUs;
 
     publishFrame(nowMs());
+    if (!_ear.ready()) _ear.begin(xPortGetCoreID());  // loads once; stays loaded while the app is open
     startTasks();
 }
 
@@ -164,6 +166,7 @@ void AppPet::onClose()
 {
     mclog::tagInfo(getAppInfo().name, "on close");
     stopTasks();
+    _ear.end();  // frees the model's PSRAM for other apps
     saveState();
     _keys.reset();
     _body.reset();
@@ -244,6 +247,10 @@ void AppPet::onRunning()
     // ---- physics ----
     const bool sleeping = _brain.sleeping();
     _body->setHome(!_petting);
+    if (ms < _home_until) {  // "come here": roll to the middle
+        _body->impulse((kCenter - _body->x()) * 4.0f * dt - _body->vx() * 2.0f * dt,
+                       (kCenter - _body->y()) * 4.0f * dt - _body->vy() * 2.0f * dt);
+    }
     const float impact = _body->step(dt, _motion.gravityX(), _motion.gravityY(), _hx, _hy);
     if (impact > 0) {
         const float strength = std::min(impact / 900.0f, 1.0f);
@@ -277,7 +284,9 @@ void AppPet::onRunning()
         ctx.music    = _music.load();
         ctx.touching = _petting;
         ctx.faceDown = _motion.isFaceDown();
-        _out         = _brain.tick(ms, 1.0f / kBrainHz, ctx);
+        const SpeechEar::Heard heard = _ear.poll();
+        if (heard.intent >= 0) _brain.heard(static_cast<uint8_t>(heard.intent), ms);
+        _out = _brain.tick(ms, 1.0f / kBrainHz, ctx);
 
         if (_out.say) {
             std::strncpy(_say_buf, _out.say, sizeof(_say_buf) - 1);
@@ -287,7 +296,12 @@ void AppPet::onRunning()
         }
         if (_out.hop > 0) _body->hop(_out.hop);
         if (_out.buzzMs) hal.vibrate(_out.buzzMs, _out.buzzStrength);
-        if (_out.chirp != pet::Chirp::None) playChirp(_out.chirp, ms);
+        if (_out.voice != pet::Voice::None) {
+            playVoice(_out.voice, ms);
+        } else if (_out.chirp != pet::Chirp::None) {
+            playChirp(_out.chirp, ms);
+        }
+        if (_out.action != pet::Action::None) doAction(_out.action, ms);
 
         // Dance: hop on every beat.
         // Dance: hop each time the beat phase wraps around.
@@ -371,6 +385,103 @@ void AppPet::spawnTreat(uint32_t ms)
 /*                                    Sound                                   */
 /* -------------------------------------------------------------------------- */
 
+void AppPet::doAction(pet::Action action, uint32_t ms)
+{
+    using pet::Action;
+    switch (action) {
+        case Action::Spin: _spin_t0 = ms; break;
+        case Action::Shiver: _shiver_until = ms + 1200; break;
+        case Action::Nod: _nod_until = ms + 1200; break;
+        case Action::ShakeHead: _headshake_until = ms + 1000; break;
+        case Action::Wiggle: _wiggle_until = ms + 1000; break;
+        case Action::ComeHome: _home_until = ms + 1800; break;
+        case Action::ShowStats: _stats_until = ms + 4000; break;
+        case Action::Treat: spawnTreat(ms); break;
+        case Action::Hide: {
+            const float a = (std::rand() % 360) * 0.01745f;
+            _body->impulse(std::cos(a) * 900.0f, std::sin(a) * 900.0f);
+            break;
+        }
+        default: break;  // Hop/BigHop/Dance/Sleep/Wake are handled by Brain outputs
+    }
+}
+
+// The pet's "voice": babble syllables built from a few harmonics shaped like vowels,
+// with a pitch contour per emotion. Tiny and procedural, like the chirps.
+void AppPet::playVoice(pet::Voice voice, uint32_t ms)
+{
+    enum V : uint8_t { A, I, U };
+    struct Syl {
+        float f0, f1, dur;
+        uint8_t vowel;
+        float vol, vib, gap;
+    };
+    auto rnd = [](float lo, float hi) { return lo + (hi - lo) * (std::rand() % 1000) / 1000.0f; };
+    std::vector<Syl> syl;
+    using pet::Voice;
+    switch (voice) {
+        case Voice::Hello: syl = {{520, 700, .10f, A, 1, 0, .03f}, {700, 920, .16f, I, 1, 0, 0}}; break;
+        case Voice::Happy: syl = {{600, 760, .08f, A, 1, 0, .03f}, {660, 860, .08f, I, 1, 0, .03f}, {720, 960, .12f, A, 1, 0, 0}}; break;
+        case Voice::Laugh:
+            for (int i = 0; i < 4; ++i) syl.push_back({820 - i * 30.f, 720 - i * 30.f, .06f, I, 1 - i * .12f, 0, .04f});
+            break;
+        case Voice::Question: syl = {{460, 450, .08f, U, .9f, 0, .03f}, {500, 820, .18f, A, 1, 0, 0}}; break;
+        case Voice::Yes: syl = {{620, 720, .08f, I, 1, 0, .03f}, {720, 600, .10f, A, 1, 0, 0}}; break;
+        case Voice::No: syl = {{400, 330, .12f, U, 1, 0, .04f}, {340, 390, .12f, U, .9f, 0, 0}}; break;
+        case Voice::Sad: syl = {{500, 380, .25f, U, .9f, 4, .05f}, {380, 290, .32f, U, .7f, 4, 0}}; break;
+        case Voice::Sleepy: syl = {{520, 300, .60f, A, .8f, 3, 0}}; break;
+        case Voice::Excited:
+            for (int i = 0; i < 6; ++i) {
+                const float f = rnd(780, 1050);
+                syl.push_back({f, f * rnd(1.0f, 1.2f), .06f, static_cast<uint8_t>(std::rand() % 3), 1, 0, .025f});
+            }
+            break;
+        case Voice::Love: syl = {{540, 660, .16f, U, .9f, 6, .04f}, {660, 600, .22f, A, .9f, 6, 0}}; break;
+        case Voice::Angry: syl = {{230, 180, .30f, A, 1, 18, 0}}; break;
+        case Voice::Scared:
+            for (int i = 0; i < 3; ++i) syl.push_back({900, 1020, .07f, I, .9f, 30, .03f});
+            break;
+        case Voice::Proud: syl = {{520, 520, .09f, A, 1, 0, .04f}, {780, 780, .24f, A, 1, 5, 0}}; break;
+        case Voice::Sing: {
+            const float notes[] = {523, 659, 784, 659, 1047};
+            for (float n : notes) syl.push_back({n, n, .14f, A, .9f, 5, .02f});
+            break;
+        }
+        case Voice::Yum: syl = {{520, 460, .09f, U, 1, 0, .05f}, {520, 460, .09f, U, 1, 0, 0}}; break;
+        case Voice::Shy: syl = {{720, 780, .07f, I, .5f, 0, .04f}, {780, 720, .07f, I, .5f, 0, 0}}; break;
+        default: return;
+    }
+    // Harmonic amplitudes approximating vowel colour (1st..5th harmonic).
+    static constexpr float kVowel[3][5] = {
+        {0.55f, 0.50f, 0.35f, 0.18f, 0.08f},  // "a": open, bright
+        {0.80f, 0.15f, 0.10f, 0.25f, 0.20f},  // "i": thin with high sparkle
+        {0.90f, 0.30f, 0.06f, 0.03f, 0.02f},  // "u": round, dark
+    };
+
+    const int sr = GetHAL().getAudioSampleRate();
+    std::vector<int16_t> pcm;
+    float phase = 0, total = 0;
+    const float jitter = rnd(0.95f, 1.06f);  // never quite the same twice
+    for (const auto& s : syl) {
+        const int count = static_cast<int>(s.dur * sr);
+        const float* h  = kVowel[s.vowel];
+        for (int i = 0; i < count; ++i) {
+            const float t = static_cast<float>(i) / count;
+            float f       = (s.f0 + (s.f1 - s.f0) * t) * jitter;
+            if (s.vib) f += std::sin(i * 2 * 3.14159f * 7.0f / sr) * s.vib;
+            phase += 2 * 3.14159f * f / sr;
+            float v = 0;
+            for (int k = 0; k < 5; ++k) v += h[k] * std::sin(phase * (k + 1));
+            const float env = std::min(1.0f, std::min(t * 10.0f, (1 - t) * 5.0f));
+            pcm.push_back(static_cast<int16_t>(v * env * s.vol * 0.22f * 32767));
+        }
+        pcm.insert(pcm.end(), static_cast<std::size_t>(s.gap * sr), 0);
+        total += s.dur + s.gap;
+    }
+    _holdoff_until.store(ms + static_cast<uint32_t>(total * 1000) + 300);  // don't hear ourselves
+    GetHAL().audioPlay(pcm, true);
+}
+
 void AppPet::playChirp(pet::Chirp chirp, uint32_t ms)
 {
     struct Note {
@@ -434,6 +545,10 @@ void AppPet::audioLoop()
 {
     pet::Hearing hearing;
     std::vector<int16_t> block(kMicBlock);
+    pet::Resampler resampler;
+    resampler.init(static_cast<float>(GetHAL().getAudioSampleRate()), 16000.0f);
+    std::vector<int16_t> sr_block(kMicBlock);
+    bool was_holdoff = false;
     uint32_t applied_holdoff = 0;
     uint32_t next_log        = 0;
 
@@ -448,6 +563,15 @@ void AppPet::audioLoop()
             hearing.holdoff(ms, ho - ms);
             applied_holdoff = ho;
         }
+
+        // Speech: 16 kHz for MultiNet. While the pet itself is making a sound, feed silence
+        // (so it doesn't hear itself) and reset the decoder afterwards.
+        const bool in_holdoff = ms < ho;
+        const std::size_t n16 = resampler.process(block.data(), block.size(), sr_block.data(), sr_block.size());
+        if (in_holdoff) std::fill(sr_block.begin(), sr_block.begin() + n16, 0);
+        if (was_holdoff && !in_holdoff) _ear.flush();
+        was_holdoff = in_holdoff;
+        _ear.feed(sr_block.data(), n16);
 
         const auto ev = hearing.process(block.data(), block.size(), ms);
         if (ev != pet::SoundEvent::None) _sound_events.fetch_or(1u << static_cast<int>(ev));
@@ -484,6 +608,19 @@ void AppPet::publishFrame(uint32_t ms)
         f.sy   = _body->scaleY();
         f.lean = std::clamp(_body->vx() / 45.0f, -10.0f, 10.0f);
         f.hop  = _body->hopLift();
+    }
+    // Voice-triggered animations layered on top of the physics.
+    if (_spin_t0 && ms - _spin_t0 < 800) {
+        const float t = (ms - _spin_t0) / 800.0f;
+        f.lean += 360.0f * (t * t * (3 - 2 * t));  // eased full turn
+        f.spinning = true;
+    }
+    if (ms < _shiver_until) f.x += ((ms / 30) % 2 ? 3.0f : -3.0f);
+    if (ms < _nod_until) f.y += std::sin((_nod_until - ms) * 0.0157f) * 10.0f;  // ~2.5 nods/s
+    if (ms < _headshake_until) f.lean += std::sin((_headshake_until - ms) * 0.0189f) * 12.0f;
+    if (ms < _wiggle_until) {
+        const float w = std::sin((_wiggle_until - ms) * 0.025f) * 0.07f;
+        f.sx *= 1 + w, f.sy *= 1 - w;
     }
     f.mood      = static_cast<uint8_t>(_out.mood);
     f.sleeping  = _out.sleeping;
@@ -636,7 +773,7 @@ void AppPet::drawFrame(const Frame& f)
     const float ext       = std::max(kHaloRadius, 120.0f * kFaceZoom * 1.08f) * lift * std::max(f.sx, f.sy) + 6;
     const Box cur         = {std::max(0, static_cast<int>(cx - ext)), std::max(0, static_cast<int>(cy - ext)),
                              std::min(kScreen, static_cast<int>(cx + ext) + 1), std::min(kScreen, static_cast<int>(cy + ext) + 1)};
-    const bool full       = f.showStats || f.treat || f.hearing;
+    const bool full       = f.showStats || f.treat || f.hearing || f.spinning;
     if (full || prev_full) {
         d.fillScreen(TFT_BLACK);
     } else {
@@ -709,8 +846,10 @@ void AppPet::drawFrame(const Frame& f)
         // TamaFi draws within about x ±115, y -102..+114 of the sprite centre (love heart on top,
         // speech bubble at the bottom): clip the affine blit to that instead of the full 240x240.
         const float zx = kFaceZoom * f.sx * lift, zy = kFaceZoom * f.sy * lift;
-        d.setClipRect(static_cast<int>(cx - 115 * zx), static_cast<int>(cy - 102 * zy), static_cast<int>(230 * zx),
-                      static_cast<int>(216 * zy));
+        if (!f.spinning) {
+            d.setClipRect(static_cast<int>(cx - 115 * zx), static_cast<int>(cy - 102 * zy), static_cast<int>(230 * zx),
+                          static_cast<int>(216 * zy));
+        }
         face->pushRotateZoom(&d, cx, cy, f.lean, zx, zy, TFT_BLACK);
         d.clearClipRect();
     }
