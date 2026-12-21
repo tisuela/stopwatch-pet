@@ -36,6 +36,19 @@ constexpr int kImuHz         = 100;
 constexpr int kRenderHz      = 30;
 constexpr int kRenderBusyHz  = 10;   // while the speech recognizer has a backlog
 constexpr int kTickHz        = 200;  // onRunning: input, physics, brain
+
+// Sine by table lookup, phase in cycles. libm sinf per sample at 44.1 kHz cost ~0.5 s of CPU
+// per second of pet voice, on the speech recognizer's core.
+float tsin(float cycles)
+{
+    static float table[1024];
+    static bool ready = false;
+    if (!ready) {
+        for (int i = 0; i < 1024; ++i) table[i] = std::sin(i * 2 * 3.14159265f / 1024);
+        ready = true;
+    }
+    return table[static_cast<int>(cycles * 1024.0f) & 1023];  // & wraps (two's complement)
+}
 constexpr int kBrainHz       = 20;
 constexpr int64_t kSaveEveryUs = 120LL * 1000 * 1000;
 constexpr size_t kMicBlock   = 256;  // 5.8 ms @ 44.1 kHz
@@ -482,9 +495,13 @@ void AppPet::playVoice(pet::Voice voice, uint32_t ms)
         {0.90f, 0.30f, 0.06f, 0.03f, 0.02f},  // "u": round, dark
     };
 
+    const int64_t synth_t0 = esp_timer_get_time();
     const int sr = GetHAL().getAudioSampleRate();
     std::vector<int16_t> pcm;
-    float phase = 0, total = 0;
+    float total_dur = 0;
+    for (const auto& s : syl) total_dur += s.dur + s.gap;
+    pcm.reserve(static_cast<std::size_t>(total_dur * sr) + syl.size() + 1);
+    float phase = 0, total = 0;  // phase in cycles, kept in [0, 1)
     const float jitter = rnd(0.95f, 1.06f);  // never quite the same twice
     for (const auto& s : syl) {
         const int count = static_cast<int>(s.dur * sr);
@@ -492,10 +509,11 @@ void AppPet::playVoice(pet::Voice voice, uint32_t ms)
         for (int i = 0; i < count; ++i) {
             const float t = static_cast<float>(i) / count;
             float f       = (s.f0 + (s.f1 - s.f0) * t) * jitter;
-            if (s.vib) f += std::sin(i * 2 * 3.14159f * 7.0f / sr) * s.vib;
-            phase += 2 * 3.14159f * f / sr;
+            if (s.vib) f += tsin(i * 7.0f / sr) * s.vib;
+            phase += f / sr;
+            if (phase >= 1.0f) phase -= 1.0f;
             float v = 0;
-            for (int k = 0; k < 5; ++k) v += h[k] * std::sin(phase * (k + 1));
+            for (int k = 0; k < 5; ++k) v += h[k] * tsin(phase * (k + 1));
             const float env = std::min(1.0f, std::min(t * 10.0f, (1 - t) * 5.0f));
             pcm.push_back(static_cast<int16_t>(v * env * s.vol * 0.22f * 32767));
         }
@@ -504,6 +522,8 @@ void AppPet::playVoice(pet::Voice voice, uint32_t ms)
     }
     _holdoff_until.store(ms + static_cast<uint32_t>(total * 1000) + 300);  // don't hear ourselves
     GetHAL().audioPlay(pcm, true);
+    mclog::tagInfo("Pet-Voice", "voice {} ms built in {:.1f} ms", static_cast<int>(total * 1000),
+                   (esp_timer_get_time() - synth_t0) / 1000.0f);
 }
 
 void AppPet::playChirp(pet::Chirp chirp, uint32_t ms)
@@ -542,11 +562,12 @@ void AppPet::playChirp(pet::Chirp chirp, uint32_t ms)
         const int count = static_cast<int>(n.dur * sr);
         for (int i = 0; i < count; ++i) {
             const float t   = static_cast<float>(i) / count;
-            const float f   = n.f0 + (n.f1 - n.f0) * t + (n.vib ? std::sin(i * 2 * 3.14159f * n.vib / sr) * 25.0f : 0);
-            phase += 2 * 3.14159f * f / sr;
+            const float f   = n.f0 + (n.f1 - n.f0) * t + (n.vib ? tsin(i * n.vib / sr) * 25.0f : 0);
+            phase += f / sr;  // cycles
+            if (phase >= 1.0f) phase -= 1.0f;
             const float env = std::min(1.0f, std::min(t * 12.0f, (1 - t) * 6.0f));
             // A touch of 2nd harmonic makes it sound less like a test tone.
-            const float s = (std::sin(phase) * 0.8f + std::sin(phase * 2) * 0.2f) * env * 0.32f;
+            const float s = (tsin(phase) * 0.8f + tsin(phase * 2) * 0.2f) * env * 0.32f;
             pcm.push_back(static_cast<int16_t>(s * 32767));
         }
         // short gap between notes
