@@ -121,6 +121,8 @@ SoundEvent Hearing::process(const int16_t* pcm, std::size_t count, uint32_t nowM
         if (rms < _clap_peak * 0.5f) {
             _clap_pending    = false;
             _clap_cool_until = nowMs + _t.clapCoolMs;
+            _last_clap_peak  = _clap_peak;
+            _last_clap_bg    = _slow;
             ev               = SoundEvent::Clap;
         } else if (nowMs - _clap_at > 150) {
             _clap_pending = false;  // sustained: not a clap

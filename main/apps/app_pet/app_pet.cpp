@@ -205,10 +205,10 @@ void AppPet::onRunning()
         _hy            = imu.accelY - _motion.gravityY();
         if (ms >= _next_imu_log) {  // tuning aid
             _next_imu_log = ms + 250;
-            mclog::tagInfo("Pet-IMU", "a {:+.2f} {:+.2f} {:+.2f} |a| {:.2f} lpZ {:+.2f} act {:.2f} mood {}",
-                           imu.accelX, imu.accelY, imu.accelZ,
-                           std::sqrt(imu.accelX * imu.accelX + imu.accelY * imu.accelY + imu.accelZ * imu.accelZ),
-                           _motion.gravityZ(), _motion.activity(), static_cast<int>(_out.mood));
+            float peak_hp = 0, peak_jerk = 0;
+            _motion.takePeaks(peak_hp, peak_jerk);
+            mclog::tagInfo("Pet-IMU", "peakHP {:.2f} peakJerk {:.2f} lpZ {:+.2f} act {:.2f} mood {}", peak_hp,
+                           peak_jerk, _motion.gravityZ(), _motion.activity(), static_cast<int>(_out.mood));
         }
 
         switch (ev) {
@@ -451,6 +451,10 @@ void AppPet::audioLoop()
 
         const auto ev = hearing.process(block.data(), block.size(), ms);
         if (ev != pet::SoundEvent::None) _sound_events.fetch_or(1u << static_cast<int>(ev));
+        if (ev == pet::SoundEvent::Clap) {
+            mclog::tagInfo("Pet-Ear", "CLAP peak {:.3f} background {:.4f} floor {:.4f}", hearing.lastClapPeak(),
+                           hearing.lastClapBackground(), hearing.noiseFloor());
+        }
         _hearing.store(hearing.hearing());
         _music.store(hearing.music());
         _beat_phase.store(hearing.beatPhase(ms));
@@ -554,6 +558,7 @@ void AppPet::renderLoop()
     int64_t next         = esp_timer_get_time();
     int64_t next_log     = next + 2000000;
     int frames           = 0;
+    int64_t us_face = 0, us_wait = 0, us_draw = 0, us_push = 0;
 
     while (_running.load()) {
         const int64_t now = esp_timer_get_time();
@@ -584,16 +589,25 @@ void AppPet::renderLoop()
             faceClearLook();
             looking = false;
         }
+        const int64_t t0 = esp_timer_get_time();
         faceTick(false);  // advance + rasterise into the face sprite; we composite it ourselves
         if (auto* spr = faceSprite()) tintSprite(*spr, moodColor(f.mood, f.sleeping));
-
+        const int64_t t1 = esp_timer_get_time();
         hal.beginDisplayFrame();
+        const int64_t t2 = esp_timer_get_time();
         drawFrame(f);
+        const int64_t t3 = esp_timer_get_time();
         hal.presentDisplayFrame();
+        const int64_t t4 = esp_timer_get_time();
+        us_face += t1 - t0, us_wait += t2 - t1, us_draw += t3 - t2, us_push += t4 - t3;
         frames++;
         if (now >= next_log) {
-            mclog::tagInfo("Pet-Render", "fps {} mood {} sleeping {}", frames / 2, static_cast<int>(mood), f.sleeping);
+            const int n = std::max(1, frames);
+            mclog::tagInfo("Pet-Render", "fps {} ms: face {:.1f} wait {:.1f} draw {:.1f} push {:.1f} | mood {} sleeping {}",
+                           frames / 2, us_face / 1000.0f / n, us_wait / 1000.0f / n, us_draw / 1000.0f / n,
+                           us_push / 1000.0f / n, static_cast<int>(mood), f.sleeping);
             frames   = 0;
+            us_face = us_wait = us_draw = us_push = 0;
             next_log = now + 2000000;
         }
         vTaskDelay(1);
@@ -682,7 +696,7 @@ void AppPet::drawFrame(const Frame& f)
     col.b += (target.b - col.b) * 0.10f;
 
     const float strength = f.sleeping ? 0.12f : 0.26f;
-    constexpr int kRings = 4;
+    constexpr int kRings = 3;
     for (int i = 0; i < kRings; ++i) {
         const float u = static_cast<float>(i) / kRings;  // 0 = outermost ring
         const float r = kHaloRadius * (1.0f - u) * lift;
@@ -692,7 +706,13 @@ void AppPet::drawFrame(const Frame& f)
 
     // Face: tinted TamaFi sprite, black = transparent, following the squash.
     if (auto* face = faceSprite()) {
-        face->pushRotateZoom(&d, cx, cy, f.lean, kFaceZoom * f.sx * lift, kFaceZoom * f.sy * lift, TFT_BLACK);
+        // TamaFi draws within about x ±115, y -102..+114 of the sprite centre (love heart on top,
+        // speech bubble at the bottom): clip the affine blit to that instead of the full 240x240.
+        const float zx = kFaceZoom * f.sx * lift, zy = kFaceZoom * f.sy * lift;
+        d.setClipRect(static_cast<int>(cx - 115 * zx), static_cast<int>(cy - 102 * zy), static_cast<int>(230 * zx),
+                      static_cast<int>(216 * zy));
+        face->pushRotateZoom(&d, cx, cy, f.lean, zx, zy, TFT_BLACK);
+        d.clearClipRect();
     }
 }
 

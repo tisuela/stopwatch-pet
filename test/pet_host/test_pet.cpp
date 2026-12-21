@@ -155,7 +155,7 @@ static void testHearing()
         evs    = a.run(1.5, [](double t, std::mt19937& r) {
             std::normal_distribution<float> n(0, 1.0f);
             const double dt = t - clapAt;
-            return roomNoise(t, r) + ((dt >= 0 && dt < 0.015) ? 0.6f * n(r) * float(std::exp(-dt * 200)) : 0.0f);
+            return roomNoise(t, r) + ((dt >= 0 && dt < 0.015) ? 1.0f * n(r) * float(std::exp(-dt * 100)) : 0.0f);  // ~0.7 peak like real claps
         });
         CHECK(count(evs, SoundEvent::Clap) == 1, "clap detected once (%d)", count(evs, SoundEvent::Clap));
     }

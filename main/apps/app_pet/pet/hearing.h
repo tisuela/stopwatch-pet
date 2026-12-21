@@ -35,8 +35,8 @@ struct HearingTuning {
     uint32_t offAfterMs = 550;
     uint32_t rebaseMs   = 2800;  // TamaFi: long steady sound becomes the new floor
 
-    float clapRatio      = 4.0f;    // block RMS vs slow average
-    float clapMinOver    = 0.02f;   // ...and this far above the noise floor
+    float clapRatio      = 6.0f;    // block RMS vs slow average
+    float clapMinOver    = 0.40f;  // above the noise floor; on-device claps peak 0.57-0.82, speech/thumps 0.06-0.42
     uint32_t clapCoolMs  = 700;
 
     float onsetRatio        = 1.5f;
@@ -81,6 +81,15 @@ public:
     }
     // Beat phase 0..1 when music() is true (0 = on the beat).
     float beatPhase(uint32_t nowMs) const;
+    // Loudness of the last detected clap and the slow average at that moment (tuning).
+    float lastClapPeak() const
+    {
+        return _last_clap_peak;
+    }
+    float lastClapBackground() const
+    {
+        return _last_clap_bg;
+    }
     uint32_t beatPeriodMs() const
     {
         return _beat_period_ms;
@@ -103,6 +112,7 @@ private:
     bool _clap_pending = false;
     float _clap_peak = 0, _prev_raw = 0, _prev_raw2 = 0;
     uint32_t _clap_at = 0;
+    float _last_clap_peak = 0, _last_clap_bg = 0;
     uint32_t _last_onset_ms   = 0;
     float _prev_block = 0;
     std::array<uint32_t, 12> _onsets = {};

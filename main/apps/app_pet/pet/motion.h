@@ -21,14 +21,14 @@ enum class MotionEvent : uint8_t {
 };
 
 struct MotionTuning {
-    float shakeThresholdG    = 0.55f;  // |high-pass| needed for a shake swing
-    uint8_t shakeSwings      = 4;      // alternating swings inside the window
+    float shakeThresholdG    = 0.35f;  // |high-pass| needed for a shake swing
+    uint8_t shakeSwings      = 3;      // alternating swings inside the window
     uint32_t shakeWindowMs   = 900;
     uint32_t shakeCooldownMs = 1500;
 
-    float tapJerkG          = 0.70f;  // sample-to-sample |a| change for a knock
-    float tapQuietG         = 0.22f;  // high-pass energy required around the knock
-    uint32_t tapSettleMs    = 140;    // must stay quiet this long after the knock
+    float tapJerkG          = 0.45f;  // sample-to-sample |a| change for a knock
+    float tapQuietG         = 0.40f;  // high-pass allowed after a knock (the case rings briefly)
+    uint32_t tapSettleMs    = 120;    // must stay quiet this long after the knock
     uint32_t tapCooldownMs  = 700;
 
     float faceDownZ         = -0.75f;  // low-passed accelZ (g) when face-down
@@ -56,6 +56,12 @@ public:
     {
         return _activity;
     }
+    // Peak high-pass magnitude and jerk (g) since the last call; for tuning logs.
+    void takePeaks(float& hp, float& jerk)
+    {
+        hp = _peak_hp, jerk = _peak_jerk;
+        _peak_hp = _peak_jerk = 0;
+    }
     // Low-passed gravity vector (g), screen axes.
     float gravityX() const
     {
@@ -78,6 +84,7 @@ private:
     float _prev_x = 0, _prev_y = 0, _prev_z = 1;
     float _ref_x = 1, _ref_y = 0, _ref_z = 0;  // first swing direction
     float _activity   = 0.0f;
+    float _peak_hp = 0, _peak_jerk = 0;
     uint32_t _last_ms = 0;
 
     // shake

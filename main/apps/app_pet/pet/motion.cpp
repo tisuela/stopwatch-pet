@@ -32,6 +32,8 @@ MotionEvent MotionDetector::update(float ax, float ay, float az, uint32_t nowMs)
     const float jx = ax - _prev_x, jy = ay - _prev_y, jz = az - _prev_z;
     const float jerk  = std::sqrt(jx * jx + jy * jy + jz * jz);
     _prev_x = ax, _prev_y = ay, _prev_z = az;
+    _peak_hp   = std::fmax(_peak_hp, hpMag);
+    _peak_jerk = std::fmax(_peak_jerk, jerk);
 
     // Activity envelope (fast attack, slow release).
     const float a = std::fmin(1.0f, hpMag / 1.2f);
